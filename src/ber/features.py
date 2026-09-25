@@ -58,6 +58,7 @@ def _sets(a, b, idf, prefix):
     longest = np.zeros(n, np.float32)
     exact = np.zeros(n, np.int8)
     nested = np.zeros(n, np.int8)
+    min_diff = np.full(n, -1, np.float32)
     for i, (left, right) in enumerate(zip(x, y)):
         if not left or not right:
             continue
@@ -71,6 +72,12 @@ def _sets(a, b, idf, prefix):
         if prefix == "num":
             exact[i] = left == right
             nested[i] = left <= right or right <= left
+            if left != right:
+                left_diff, right_diff = left - right, right - left
+                left_pool = left_diff if left_diff else left
+                right_pool = right_diff if right_diff else right
+                min_diff[i] = min(abs(int(u) - int(v)) for u in left_pool
+                                  for v in right_pool)
         if idf:
             denom = sum(idf.get(w, 1.0) for w in union)
             weighted[i] = sum(idf.get(w, 1.0) for w in both) / denom if denom else 0
@@ -82,7 +89,8 @@ def _sets(a, b, idf, prefix):
                 "f_first_word_equal": first}
     return {"f_num_jaccard": jac, "f_num_shared": common_n,
             "f_num_s1_share": s1_share, "f_num_longest": longest,
-            "f_num_exact": exact, "f_num_nested": nested}
+            "f_num_exact": exact, "f_num_nested": nested,
+            "f_num_min_diff": min_diff}
 
 
 def _first_token_only(a, b):
@@ -91,6 +99,20 @@ def _first_token_only(a, b):
                         and x.split()[0] != y.split()[0]
                         and x.split()[1:] == y.split()[1:]
                         for x, y in zip(a, b)), dtype=np.int8, count=len(a))
+
+
+def _one_token_small_edit(a, b):
+    """Flag equal-length token lists differing in one token by 1 or 2 edits."""
+    def close(x, y):
+        left, right = x.split(), y.split()
+        if len(left) != len(right) or not left:
+            return False
+        differing = [(u, v) for u, v in zip(left, right) if u != v]
+        return len(differing) == 1 and 1 <= Levenshtein.distance(
+            differing[0][0], differing[0][1], score_cutoff=2) <= 2
+
+    return np.fromiter((close(x, y) for x, y in zip(a, b)),
+                       dtype=np.int8, count=len(a))
 
 
 def _chunk(look, sids, cids, idf):
@@ -125,6 +147,7 @@ def _chunk(look, sids, cids, idf):
             (abs(len(x.split()) - len(y.split())) for x, y in zip(a, b)),
             dtype=np.float32, count=len(a))
         out["f_name_first_token_only_diff"] = _first_token_only(a, b)
+        out["f_name_one_token_edit_1_2"] = _one_token_small_edit(a, b)
     if "legal_form" in look:
         out["f_legal_status"] = _status(_get(look, "legal_form", sids),
                                          _get(look, "legal_form", cids))
@@ -152,7 +175,7 @@ def _chunk(look, sids, cids, idf):
             out[f"f_{col}_status"] = _status(_get(look, col, sids), _get(look, col, cids))
     if "places" in look:
         a, b = _get(look, "places", sids), _get(look, "places", cids)
-        out["f_places_jaccard"] = _sets(a, b, {}, "num")["f_num_jaccard"]
+        out["f_places_jaccard"] = _sets(a, b, {}, "places")["f_num_jaccard"]
     if "addr_norm" in look:
         out["f_s1_addr_empty"] = (_get(look, "addr_norm", sids) == "").astype(np.int8)
         out["f_cand_addr_empty"] = (_get(look, "addr_norm", cids) == "").astype(np.int8)
@@ -162,7 +185,11 @@ def _chunk(look, sids, cids, idf):
 def compute_features(cands: pd.DataFrame, norm: pd.DataFrame,
                      step: int = 50_000) -> pd.DataFrame:
     """Build numeric pair and blocking features in preallocated chunked arrays."""
-    look = norm.set_index("rid")
+    lookup_cols = [col for col in ("name_norm", "name_core", "name_compact",
+                   "name_alt", "name_raw", "legal_form", "script", "addr_norm",
+                   "addr_street", "addr_numbers", "postcode", "state", "places")
+                   if col in norm]
+    look = norm.set_index("rid")[lookup_cols]
     if not look.index.is_unique:
         raise ValueError("norm contains duplicate rid values")
     idf = _idf(norm)
@@ -172,13 +199,13 @@ def compute_features(cands: pd.DataFrame, norm: pd.DataFrame,
                 if "addr_norm" in norm else None)
     if cands.empty:
         return cands[["s1_rid", "cand_rid"]].copy()
-    buffers = None
+    buffers = {"s1_rid": cands["s1_rid"].to_numpy(np.int64, copy=False),
+               "cand_rid": cands["cand_rid"].to_numpy(np.int64, copy=False)}
     for start in range(0, len(cands), step):
         c = cands.iloc[start:start + step]
         sids = c["s1_rid"].to_numpy(np.int64)
         cids = c["cand_rid"].to_numpy(np.int64)
-        part = {"s1_rid": sids, "cand_rid": cids}
-        part.update(_chunk(look, sids, cids, idf))
+        part = _chunk(look, sids, cids, idf)
         if s1_pop is not None:
             part["f_s1_name_popularity"] = pd.Series(_get(look, "name_core", sids)).map(s1_pop).fillna(0).to_numpy(np.float32)
         if addr_pop is not None:
@@ -188,9 +215,9 @@ def compute_features(cands: pd.DataFrame, norm: pd.DataFrame,
             part[f"f_{col}"] = c[col].to_numpy(np.int8)
         if "block_score" in c:
             part["f_block_score"] = c["block_score"].to_numpy(np.float32)
-        if buffers is None:
-            buffers = {key: np.empty(len(cands), dtype=value.dtype)
-                       for key, value in part.items()}
+        for key, value in part.items():
+            if key not in buffers:
+                buffers[key] = np.empty(len(cands), dtype=value.dtype)
         end = start + len(c)
         for key, value in part.items():
             buffers[key][start:end] = value

@@ -35,6 +35,12 @@ def _rss_gb() -> float:
     return round(psutil.Process().memory_info().rss / 1e9, 2)
 
 
+def _peak_gb() -> float:
+    """Peak memory of this process so far in GB (Windows peak working set; elsewhere current RSS)."""
+    mi = psutil.Process().memory_info()
+    return round(getattr(mi, "peak_wset", mi.rss) / 1e9, 2)
+
+
 RECIPES = ["t:0.3", "t:0.4", "t:0.5", "t:0.6", "o2o+t:0.3", "o2o+t:0.4", "o2o+t:0.5", "o2o+t:0.6", "ef", "o2o+ef"]
 
 
@@ -47,8 +53,8 @@ def _stage(split: str, name: str, fn, redo: set) -> pd.DataFrame:
     t = time.time()
     df = fn()
     df.to_parquet(path, index=False)
-    STAGE_LOG[name] = {"sec": round(time.time() - t), "rss_gb": _rss_gb(), "rows": len(df)}
-    print(f"[{name}] {len(df):,} rows in {time.time() - t:.0f}s, memory now {_rss_gb()} GB")
+    STAGE_LOG[name] = {"sec": round(time.time() - t), "rss_gb": _rss_gb(), "peak_gb": _peak_gb(), "rows": len(df)}
+    print(f"[{name}] {len(df):,} rows in {time.time() - t:.0f}s, memory now {_rss_gb()} GB, peak so far {_peak_gb()} GB")
     return df
 
 
@@ -88,7 +94,7 @@ def run_train(split: str, tag: str, redo: set, sample: float = 1.0) -> None:
     df = add_labels(feats, gt)
     t = time.time()
     booster = train(df)
-    STAGE_LOG["train"] = {"sec": round(time.time() - t), "rss_gb": _rss_gb(), "rows": len(df)}
+    STAGE_LOG["train"] = {"sec": round(time.time() - t), "rss_gb": _rss_gb(), "peak_gb": _peak_gb(), "rows": len(df)}
     config.MODELS.mkdir(parents=True, exist_ok=True)
     booster.save_model(str(config.MODELS / f"lgbm_{tag}.txt"))
 
@@ -102,7 +108,7 @@ def run_train(split: str, tag: str, redo: set, sample: float = 1.0) -> None:
 
     line = {"time": time.strftime("%Y-%m-%d %H:%M"), "tag": tag, "split": split, "commit": _commit(),
             "blocking": blk, "best_recipe": best, "val": results[best], "n_features": len(booster.feature_name()),
-            "stages": STAGE_LOG, "peak_rss_gb": _rss_gb()}
+            "stages": STAGE_LOG, "peak_rss_gb": _peak_gb()}
     log = config.REPO / "experiments" / "results.jsonl"
     log.parent.mkdir(exist_ok=True)
     with open(log, "a") as f:
@@ -118,7 +124,7 @@ def run_predict(split: str, tag: str, recipe: str, redo: set) -> None:
     t = time.time()
     scores = predict(booster, feats)
     matches = decide.apply(scores, recipe)
-    STAGE_LOG["predict+decide"] = {"sec": round(time.time() - t), "rss_gb": _rss_gb(), "rows": len(scores)}
+    STAGE_LOG["predict+decide"] = {"sec": round(time.time() - t), "rss_gb": _rss_gb(), "peak_gb": _peak_gb(), "rows": len(scores)}
     out = config.OUTPUT / f"{split}_{tag}"
     write_submission(norm[["rid", "entity_id", "src"]], matches, cands, out)
     print(f"recipe {recipe}: {len(matches):,} matched pairs")

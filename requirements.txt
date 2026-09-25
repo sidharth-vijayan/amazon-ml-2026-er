@@ -1,0 +1,14 @@
+# Core (pin exact versions with `pip freeze` before the final submission)
+numpy>=2.0
+pandas>=3.0            # 3.x stores text as compact Arrow strings (much less RAM)
+pyarrow>=15
+rapidfuzz>=3.9
+lightgbm>=4.3
+scikit-learn>=1.4
+pytest>=8
+psutil>=5.9            # memory logging (BSD)
+# Added by owners when needed (all MIT/Apache/BSD):
+# jellyfish            phonetic codes (MIT)
+# indic-transliteration  Indic script -> Latin (MIT)
+# sentence-transformers  embeddings (Apache 2.0)  + torch from pytorch.org
+# faiss-cpu            nearest-neighbour search (MIT)

@@ -1,0 +1,11 @@
+data/
+output/
+models/
+*.parquet
+*.tsv
+*.zip
+__pycache__/
+*.egg-info/
+.venv/
+.ipynb_checkpoints/
+.DS_Store

@@ -1,0 +1,147 @@
+"""End-to-end runner (owner: Sidharth). Each stage is cached in data/interim/; --redo recomputes.
+
+Train and validate (dev pack on any laptop, full train on the 24 GB machine):
+    python -m ber.pipeline train --split dev --tag v0
+Predict the test set and write validated submission files:
+    python -m ber.pipeline predict --split test --tag v0            # uses the recipe chosen on validation
+    python -m ber.pipeline predict --split test --tag v0 --decide ef
+Every train run appends a line to experiments/results.jsonl.
+"""
+import argparse
+import json
+import subprocess
+import time
+
+import lightgbm as lgb
+import pandas as pd
+import psutil
+
+from . import config, decide
+from .blocking import generate_candidates
+from .evaluate import blocking_report, report
+from .features import compute_features
+from .io_utils import load, run_validator, write_submission
+from .model import add_labels, predict, train
+from .normalize import normalize_records
+from .split import is_val, sample_mask
+
+TEST_MIX = {"India": 0.47, "US": 0.38, "France": 0.15}
+# EDA confirmed every S2/S3 record belongs to at most one S1, so "o2o" (one-to-one) is safe.
+STAGE_LOG: dict = {}          # stage -> {"sec": ..., "rss_gb": ...}, written to results.jsonl
+
+
+def _rss_gb() -> float:
+    """Current memory use of this process in GB."""
+    return round(psutil.Process().memory_info().rss / 1e9, 2)
+
+
+RECIPES = ["t:0.3", "t:0.4", "t:0.5", "t:0.6", "o2o+t:0.3", "o2o+t:0.4", "o2o+t:0.5", "o2o+t:0.6", "ef", "o2o+ef"]
+
+
+def _stage(split: str, name: str, fn, redo: set) -> pd.DataFrame:
+    """Load a cached stage output, or compute and cache it."""
+    path = config.interim(split, name)
+    if path.exists() and name not in redo:
+        print(f"[{name}] cached: {path.name}")
+        return pd.read_parquet(path)
+    t = time.time()
+    df = fn()
+    df.to_parquet(path, index=False)
+    STAGE_LOG[name] = {"sec": round(time.time() - t), "rss_gb": _rss_gb(), "rows": len(df)}
+    print(f"[{name}] {len(df):,} rows in {time.time() - t:.0f}s, memory now {_rss_gb()} GB")
+    return df
+
+
+def _upstream(split: str, redo: set, sample: float = 1.0):
+    """Run or load normalize -> blocking -> features. Blocking always sees ALL records (real density);
+    with sample < 1, features are built only for that share of S1 entities (fits full train in RAM)."""
+    norm = _stage(split, "norm", lambda: normalize_records(load(split, "records")), redo)
+    if "norm" in redo:
+        redo = redo | {"candidates"}
+    cands = _stage(split, "candidates", lambda: generate_candidates(norm), redo)
+    if "candidates" in redo:
+        redo = redo | {"features"}
+    fc = cands[sample_mask(cands["s1_rid"].to_numpy(), sample)] if sample < 1 else cands
+    feats = _stage(split, "features", lambda: compute_features(fc, norm), redo)
+    return norm, cands, feats
+
+
+def _commit() -> str:
+    try:
+        return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=config.REPO, text=True,
+                                       stderr=subprocess.DEVNULL).strip()
+    except Exception:
+        return "unknown"
+
+
+def run_train(split: str, tag: str, redo: set, sample: float = 1.0) -> None:
+    """Build features, train on folds 1-4, evaluate every decision recipe on fold 0, save the model."""
+    norm, cands, feats = _upstream(split, redo, sample)
+    gt = load(split, "gt")
+    s1 = norm.loc[norm["src"] == 1, ["rid", "country"]]
+    if sample < 1:
+        s1 = s1[sample_mask(s1["rid"].to_numpy(), sample)]
+    val_s1 = s1[is_val(s1["rid"].to_numpy())]
+    blk = blocking_report(cands, gt, val_s1["rid"].to_numpy())
+    print("blocking (val):", json.dumps(blk))
+
+    df = add_labels(feats, gt)
+    t = time.time()
+    booster = train(df)
+    STAGE_LOG["train"] = {"sec": round(time.time() - t), "rss_gb": _rss_gb(), "rows": len(df)}
+    config.MODELS.mkdir(parents=True, exist_ok=True)
+    booster.save_model(str(config.MODELS / f"lgbm_{tag}.txt"))
+
+    scores = predict(booster, df[is_val(df["s1_rid"].to_numpy())])
+    results = {r: report(decide.apply(scores, r), gt, val_s1, TEST_MIX) for r in RECIPES}
+    for r, m in sorted(results.items(), key=lambda x: -x[1]["f05"]):
+        print(f"{r:12s} f05={m['f05']:.5f} P={m['precision_micro']:.4f} R={m['recall_micro']:.4f} "
+              f"singletons={m['f05_singletons']:.4f}")
+    best = max(results, key=lambda r: results[r]["f05"])
+    (config.MODELS / f"lgbm_{tag}.json").write_text(json.dumps({"recipe": best}))
+
+    line = {"time": time.strftime("%Y-%m-%d %H:%M"), "tag": tag, "split": split, "commit": _commit(),
+            "blocking": blk, "best_recipe": best, "val": results[best], "n_features": len(booster.feature_name()),
+            "stages": STAGE_LOG, "peak_rss_gb": _rss_gb()}
+    log = config.REPO / "experiments" / "results.jsonl"
+    log.parent.mkdir(exist_ok=True)
+    with open(log, "a") as f:
+        f.write(json.dumps(line) + "\n")
+    print(f"best: {best} f05={results[best]['f05']:.5f} -> logged to {log}")
+
+
+def run_predict(split: str, tag: str, recipe: str, redo: set) -> None:
+    """Score every candidate, apply the decision recipe, write and validate the submission files."""
+    norm, cands, feats = _upstream(split, redo)
+    booster = lgb.Booster(model_file=str(config.MODELS / f"lgbm_{tag}.txt"))
+    recipe = recipe or json.loads((config.MODELS / f"lgbm_{tag}.json").read_text())["recipe"]
+    t = time.time()
+    scores = predict(booster, feats)
+    matches = decide.apply(scores, recipe)
+    STAGE_LOG["predict+decide"] = {"sec": round(time.time() - t), "rss_gb": _rss_gb(), "rows": len(scores)}
+    out = config.OUTPUT / f"{split}_{tag}"
+    write_submission(norm[["rid", "entity_id", "src"]], matches, cands, out)
+    print(f"recipe {recipe}: {len(matches):,} matched pairs")
+    if split == "test":
+        print("validator:", "PASS" if run_validator(out) else "FAILED or not run")
+    line = {"time": time.strftime("%Y-%m-%d %H:%M"), "cmd": "predict", "tag": tag, "split": split,
+            "commit": _commit(), "recipe": recipe, "stages": STAGE_LOG, "n_matches": len(matches)}
+    with open(config.REPO / "experiments" / "results.jsonl", "a") as f:
+        f.write(json.dumps(line) + "\n")
+    print("stage times:", json.dumps(STAGE_LOG))
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["train", "predict"])
+    ap.add_argument("--split", required=True)
+    ap.add_argument("--tag", required=True)
+    ap.add_argument("--decide", default=None, help="decision recipe for predict, e.g. 'o2o+ef'")
+    ap.add_argument("--redo", default="", help="comma list of stages to recompute: norm,candidates,features")
+    ap.add_argument("--sample", type=float, default=1.0, help="train only: share of S1 entities to build features for")
+    a = ap.parse_args()
+    redo = {s for s in a.redo.split(",") if s}
+    if a.cmd == "train":
+        run_train(a.split, a.tag, redo, a.sample)
+    else:
+        run_predict(a.split, a.tag, a.decide, redo)

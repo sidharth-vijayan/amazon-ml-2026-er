@@ -43,6 +43,7 @@ PASSES = [
 ]
 
 _LAST_PROFILE: dict = {}
+_SPARSE_TOPK_PATH_PRINTED = False
 
 
 def _now() -> float:
@@ -240,79 +241,99 @@ def _sparse_topk_rows(
     query_rids: np.ndarray,
     top_k: int,
     *,
-    query_chunk: int = 4096,
+    query_chunk: int = 65_536,
 ) -> pd.DataFrame:
     """Find top-k sparse cosine matches for each query row.
 
-    If sparse_dot_topn is installed it is used for efficient sparse top-k multiplication.
-    Otherwise, a chunked SciPy sparse multiplication fallback is used.
+    ``sparse_dot_topn`` is a required runtime dependency for the optimized
+    blocker. It performs sparse matrix multiplication and top-k selection in
+    compiled, parallel code. Results are unpacked with vectorized NumPy using
+    CSR ``indptr``/``indices``/``data`` arrays; there is no Python loop over
+    query rows.
+
+    The old SciPy per-row fallback is intentionally removed. ``requirements.txt``
+    pins sparse_dot_topn for the competition environment, and silently falling
+    back to the very slow implementation makes a benchmark look successful while
+    violating the runtime budget.
     """
     if top_k <= 0 or query.shape[0] == 0 or base.shape[0] == 0:
         return _empty_pairs().assign(_cos=np.float32([]))
 
-    base_t = base.T.tocsc()
+    global _SPARSE_TOPK_PATH_PRINTED
+
+    try:
+        from sparse_dot_topn import sp_matmul_topn
+    except Exception as exc:
+        raise RuntimeError(
+            "sparse_dot_topn==1.2.0 is required for TF-IDF blocking. "
+            "Install it with: pip install sparse_dot_topn==1.2.0"
+        ) from exc
+
+    if not _SPARSE_TOPK_PATH_PRINTED:
+        print("SPARSE_TOPK_PATH=sparse_dot_topn")
+        _SPARSE_TOPK_PATH_PRINTED = True
+
+    query = query.tocsr()
+    # sparse_dot_topn accepts CSR directly. Keeping B as CSR avoids the extra
+    # CSC->CSR conversion noted in the library documentation.
+    base_t = base.transpose().tocsr()
+
+    q_chunk = max(1, int(query_chunk))
     rows_s1: list[np.ndarray] = []
     rows_c: list[np.ndarray] = []
     rows_score: list[np.ndarray] = []
+    n_threads = max(1, os.cpu_count() or 1)
 
-    # Prefer sparse_dot_topn where available.  The package is optional in order to keep
-    # this module installable with the existing requirements; the fallback follows the
-    # brief's SciPy chunking approach.
-    sparse_topn = None
-    try:
-        from sparse_dot_topn import sp_matmul_topn as sparse_topn
-    except Exception:
-        try:
-            from sparse_dot_topn.api import sp_matmul_topn as sparse_topn
-        except Exception:
-            sparse_topn = None
+    n_chunks = (query.shape[0] + q_chunk - 1) // q_chunk
+    sparse_t0 = _now()
+    print(
+        "[SPARSE-TIMER] START "
+        f"query_rows={query.shape[0]:,} base_rows={base.shape[0]:,} "
+        f"features={base.shape[1]:,} top_k={top_k} "
+        f"chunk={q_chunk:,} chunks={n_chunks:,} threads={n_threads}",
+        flush=True,
+    )
 
-    if sparse_topn is not None:
-        try:
-            prod = sparse_topn(
-                query.tocsr(),
-                base_t,
-                top_n=int(top_k),
-                threshold=0.0,
-                sort=True,
-                n_threads=max(1, os.cpu_count() or 1),
-            ).tocsr()
-            for i in range(prod.shape[0]):
-                start, end = prod.indptr[i], prod.indptr[i + 1]
-                if end <= start:
-                    continue
-                idx = prod.indices[start:end]
-                val = prod.data[start:end]
-                rows_s1.append(np.full(len(idx), query_rids[i], dtype=np.int64))
-                rows_c.append(base_rids[idx].astype(np.int64, copy=False))
-                rows_score.append(val.astype(np.float32, copy=False))
-        except Exception:
-            # Some sparse_dot_topn releases expose slightly different call signatures.
-            # Fall through to the portable SciPy implementation rather than failing.
-            sparse_topn = None
+    for start_row in range(0, query.shape[0], q_chunk):
+        stop_row = min(start_row + q_chunk, query.shape[0])
+        q = query[start_row:stop_row]
 
-    if sparse_topn is None:
-        query = query.tocsr()
-        for start in range(0, query.shape[0], max(1, query_chunk)):
-            stop = min(start + max(1, query_chunk), query.shape[0])
-            prod = (query[start:stop] @ base_t).tocsr()
-            for local_i in range(prod.shape[0]):
-                p0, p1 = prod.indptr[local_i], prod.indptr[local_i + 1]
-                if p1 <= p0:
-                    continue
-                idx = prod.indices[p0:p1]
-                val = prod.data[p0:p1]
-                k = min(int(top_k), len(val))
-                if k < len(val):
-                    keep = np.argpartition(val, -k)[-k:]
-                else:
-                    keep = np.arange(len(val))
-                keep = keep[np.argsort(val[keep])[::-1]]
-                rows_s1.append(
-                    np.full(k, query_rids[start + local_i], dtype=np.int64)
-                )
-                rows_c.append(base_rids[idx[keep]].astype(np.int64, copy=False))
-                rows_score.append(val[keep].astype(np.float32, copy=False))
+        prod = sp_matmul_topn(
+            q,
+            base_t,
+            top_n=int(top_k),
+            threshold=0.0,
+            sort=True,
+            n_threads=n_threads,
+        ).tocsr()
+
+        nnz_per_row = np.diff(prod.indptr)
+        total_nnz = int(prod.nnz)
+        if total_nnz == 0:
+            continue
+
+        # Vectorized mapping from flattened CSR entries back to query rows.
+        row_idx = np.repeat(
+            np.arange(prod.shape[0], dtype=np.int32),
+            nnz_per_row,
+        )
+        idx = prod.indices.astype(np.int64, copy=False)
+        val = prod.data.astype(np.float32, copy=False)
+
+        rows_s1.append(query_rids[start_row:stop_row][row_idx].astype(np.int64, copy=False))
+        rows_c.append(base_rids[idx].astype(np.int64, copy=False))
+        rows_score.append(val)
+
+        del prod, row_idx, idx, val
+
+    sparse_elapsed = _now() - sparse_t0
+    produced_pairs = int(sum(arr.size for arr in rows_s1))
+    print(
+        "[SPARSE-TIMER] END   "
+        f"elapsed={sparse_elapsed:.2f}s chunks={n_chunks:,} "
+        f"produced={produced_pairs:,}",
+        flush=True,
+    )
 
     if not rows_s1:
         return _empty_pairs().assign(_cos=np.float32([]))
@@ -394,15 +415,35 @@ def _tfidf_pass(
     s1_sub = s1.loc[s1_valid]
     oth_sub = oth.loc[oth_valid]
 
+    print(
+        "[TFIDF-TIMER] TRANSFORM-START "
+        f"field={text_col} s1_rows={len(s1_sub):,} oth_rows={len(oth_sub):,} "
+        f"transform_chunk={transform_chunk:,}",
+        flush=True,
+    )
+    t_transform = _now()
     X_s1 = _transform_tfidf(
         vectorizer,
         s1_sub[text_col],
         chunk_size=transform_chunk,
     )
+    x_s1_time = _now() - t_transform
+
+    t_transform = _now()
     X_oth = _transform_tfidf(
         vectorizer,
         oth_sub[text_col],
         chunk_size=transform_chunk,
+    )
+    x_oth_time = _now() - t_transform
+
+    print(
+        "[TFIDF-TIMER] TRANSFORM-END   "
+        f"field={text_col} s1={x_s1_time:.2f}s oth={x_oth_time:.2f}s "
+        f"total={x_s1_time + x_oth_time:.2f}s "
+        f"nnz_s1={X_s1.nnz:,} nnz_oth={X_oth.nnz:,} "
+        f"features={X_s1.shape[1]:,}",
+        flush=True,
     )
 
     reverse = _sparse_topk_rows(
@@ -429,12 +470,26 @@ def _tfidf_pass(
         )
     frames = [x for x in (reverse, forward) if not x.empty]
     if not frames:
+        print(
+            "[TFIDF-TIMER] POST-SPARSE "
+            f"field={text_col} reverse_pairs=0 forward_pairs=0",
+            flush=True,
+        )
         return _empty_pairs().assign(_cos=np.float32([]))
     out = pd.concat(frames, ignore_index=True)
-    return (
+    t_group = _now()
+    out = (
         out.groupby(["s1_rid", "cand_rid"], as_index=False, sort=False)["_cos"]
         .max()
     )
+    print(
+        "[TFIDF-TIMER] POST-SPARSE "
+        f"field={text_col} reverse_pairs={len(reverse):,} "
+        f"forward_pairs={len(forward):,} dedup_pairs={len(out):,} "
+        f"groupby={_now() - t_group:.2f}s",
+        flush=True,
+    )
+    return out
 
 
 def _address_text(df: pd.DataFrame) -> pd.Series:
@@ -541,6 +596,8 @@ def _generate_country(
     timings: dict[str, float] | None = None,
     truth: pd.DataFrame | None = None,
     pass_reports: list[pd.DataFrame] | None = None,
+    miss_audit_parts: list[pd.DataFrame] | None = None,
+    miss_summary_parts: list[pd.DataFrame] | None = None,
 ) -> pd.DataFrame:
     """Generate the complete union of blocking passes for one country."""
     if df.empty:
@@ -558,8 +615,18 @@ def _generate_country(
 
     def timed(name: str, fn):
         t0 = _now()
+        print(
+            f"[BLOCK-TIMER] START country={df['country'].iloc[0]!s} stage={name}",
+            flush=True,
+        )
         result = fn()
-        timings[name] = timings.get(name, 0.0) + (_now() - t0)
+        elapsed = _now() - t0
+        timings[name] = timings.get(name, 0.0) + elapsed
+        print(
+            f"[BLOCK-TIMER] END   country={df['country'].iloc[0]!s} "
+            f"stage={name} elapsed={elapsed:.2f}s",
+            flush=True,
+        )
         return result
 
     legacy = timed(
@@ -705,8 +772,42 @@ def _generate_country(
         ["s1_rid", "block_score", "cand_rid"],
         ascending=[True, False, True],
         kind="mergesort",
+    ).reset_index(drop=True)
+
+    # Rank each candidate within its S1 immediately before the final cap.
+    raw_union["_raw_rank"] = (
+        raw_union.groupby("s1_rid", sort=False).cumcount().astype(np.int32) + 1
     )
-    out = raw_union.groupby("s1_rid", sort=False).head(int(top_k)).copy()
+    out = raw_union[raw_union["_raw_rank"] <= int(top_k)].copy()
+
+    if (
+        truth is not None
+        and miss_audit_parts is not None
+        and miss_summary_parts is not None
+    ):
+        truth_country = truth[
+            truth["s1_rid"].isin(s1["rid"])
+            & truth["cand_rid"].isin(oth["rid"])
+        ][["s1_rid", "cand_rid"]].drop_duplicates()
+
+        if not truth_country.empty:
+            audit = _classify_missed_true_pairs(
+                out,
+                raw_union,
+                truth_country,
+                country=str(df["country"].iloc[0]),
+            )
+            if not audit.empty:
+                miss_audit_parts.append(audit)
+
+            summary = (
+                audit["diagnosis"].value_counts()
+                .rename_axis("diagnosis")
+                .reset_index(name="count")
+            )
+            summary["country"] = str(df["country"].iloc[0])
+            summary = summary[["country", "diagnosis", "count"]]
+            miss_summary_parts.append(summary)
 
     cols = ["s1_rid", "cand_rid", *PASSES, "block_score"]
     out = out[cols]
@@ -750,6 +851,64 @@ def _pass_diagnostics(
             }
         )
     return pd.DataFrame(rows)
+
+
+def _classify_missed_true_pairs(
+    final_cands: pd.DataFrame,
+    raw_union: pd.DataFrame,
+    truth: pd.DataFrame,
+    *,
+    country: str,
+) -> pd.DataFrame:
+    """Classify final-cap misses as no_pass or cap_removed.
+
+    A true pair is ``no_pass`` when no blocking pass proposed it into the
+    pre-cap union. It is ``cap_removed`` when a pass proposed it but its
+    deterministic rank after block_score sorting exceeded the final top-k.
+    """
+    keys = ["s1_rid", "cand_rid"]
+    empty = pd.DataFrame(
+        columns=[
+            "country", "s1_rid", "cand_rid", "diagnosis", "raw_rank",
+            "block_score", *PASSES, "proposed_by",
+        ]
+    )
+    truth_pairs = truth[keys].drop_duplicates()
+    if truth_pairs.empty:
+        return empty
+
+    final_keys = final_cands[keys].drop_duplicates()
+    missed = truth_pairs.merge(
+        final_keys, on=keys, how="left", indicator=True
+    )
+    missed = missed.loc[missed["_merge"] == "left_only", keys].copy()
+    if missed.empty:
+        return empty
+
+    raw_lookup = raw_union[
+        keys + ["_raw_rank", "block_score", *PASSES]
+    ].drop_duplicates(keys)
+    audit = missed.merge(raw_lookup, on=keys, how="left")
+
+    audit["diagnosis"] = np.where(
+        audit["_raw_rank"].notna(), "cap_removed", "no_pass"
+    )
+    audit["raw_rank"] = audit["_raw_rank"].fillna(0).astype(np.int32)
+    audit["block_score"] = audit["block_score"].fillna(0).astype(np.float32)
+    for name in PASSES:
+        audit[name] = audit[name].fillna(0).astype(np.int8)
+
+    audit["proposed_by"] = [
+        ",".join(name for name, flag in zip(PASSES, row) if flag == 1)
+        for row in audit[PASSES].to_numpy(dtype=np.int8)
+    ]
+    audit.insert(0, "country", country)
+    return audit[
+        [
+            "country", "s1_rid", "cand_rid", "diagnosis", "raw_rank",
+            "block_score", *PASSES, "proposed_by",
+        ]
+    ].reset_index(drop=True)
 
 
 def _print_misses(
@@ -816,13 +975,16 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
     transform_chunk = int(kw.get("transform_chunk", 100_000))
     sparse_query_chunk = int(kw.get("sparse_query_chunk", 4096))
     emb_path = kw.get("emb_path")
+    diagnose_misses = bool(kw.get("diagnose_misses", False))
+    report_passes = bool(kw.get("report_passes", False))
+    miss_audit_path = kw.get("miss_audit_path")
     truth_arg = kw.get("truth")
     truth = None
     if truth_arg is not None:
         truth = truth_arg[["s1_rid", "cand_rid"]].drop_duplicates().copy()
         truth["s1_rid"] = truth["s1_rid"].astype(np.int64)
         truth["cand_rid"] = truth["cand_rid"].astype(np.int64)
-    pass_reports: list[pd.DataFrame] = []
+    pass_reports: list[pd.DataFrame] | None = [] if report_passes else None
 
     if top_k <= 0:
         raise ValueError("top_k must be positive")
@@ -870,12 +1032,19 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
 
     profile_rows = []
     country_parts = []
+    miss_audit_parts: list[pd.DataFrame] = []
+    miss_summary_parts: list[pd.DataFrame] = []
     unique_countries = sorted(norm["country"].astype(str).unique())
 
     for country in unique_countries:
         mask = norm["country"] == country
         cdf = norm.loc[mask].copy()
 
+        print(
+            f"[COUNTRY-TIMER] START country={country} rows={len(cdf):,} "
+            f"s1={(cdf['src'] == 1).sum():,} oth={(cdf['src'] > 1).sum():,}",
+            flush=True,
+        )
         timings: dict[str, float] = {}
         country_t0 = _now()
         part = _generate_country(
@@ -895,18 +1064,26 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
             timings=timings,
             truth=truth,
             pass_reports=pass_reports,
+            miss_audit_parts=miss_audit_parts if diagnose_misses else None,
+            miss_summary_parts=miss_summary_parts if diagnose_misses else None,
         )
         country_elapsed = _now() - country_t0
+        print(
+            f"[COUNTRY-TIMER] END   country={country} elapsed={country_elapsed:.2f}s "
+            f"pairs_after_cap={len(part):,}",
+            flush=True,
+        )
         country_parts.append(part)
 
-        profile_rows.append(
-            {
-                "country": country,
-                "seconds": country_elapsed,
-                "pairs_after_cap": len(part),
-                "rss_bytes_after": _rss_bytes(),
-            }
-        )
+        profile_row = {
+            "country": country,
+            "seconds": country_elapsed,
+            "pairs_after_cap": len(part),
+            "rss_bytes_after": _rss_bytes(),
+        }
+        for stage_name, stage_seconds in timings.items():
+            profile_row[f"stage_{stage_name}_seconds"] = stage_seconds
+        profile_rows.append(profile_row)
 
         del cdf, part
         gc.collect()
@@ -955,6 +1132,24 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
         "tfidf_name_enabled": bool(name_vec is not None),
         "tfidf_addr_enabled": bool(addr_vec is not None),
         "emb_enabled": bool(emb_path and Path(emb_path).exists()),
+        "diagnose_misses": diagnose_misses,
+        "report_passes": report_passes,
+        "sparse_topk_path": "sparse_dot_topn" if _SPARSE_TOPK_PATH_PRINTED else "not_used",
+        "miss_diagnosis": (
+            pd.concat(miss_summary_parts, ignore_index=True)
+            if miss_summary_parts
+            else pd.DataFrame(columns=["country", "diagnosis", "count"])
+        ),
+        "miss_audit": (
+            pd.concat(miss_audit_parts, ignore_index=True)
+            if miss_audit_parts
+            else pd.DataFrame(
+                columns=[
+                    "country", "s1_rid", "cand_rid", "diagnosis", "raw_rank",
+                    "block_score", *PASSES, "proposed_by",
+                ]
+            )
+        ),
         "caps": {
             "max_block": max_block,
             "max_df": max_df,
@@ -968,7 +1163,40 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
         "input_records": int(len(norm)),
         "full_test_record_multiplier": 12_000_000 / max(len(norm), 1),
     }
+    # Persist the miss audit only when explicitly requested.
+    if diagnose_misses and miss_audit_path:
+        audit_path = Path(miss_audit_path)
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        _LAST_PROFILE["miss_audit"].to_parquet(audit_path, index=False)
+        _LAST_PROFILE["miss_audit_path"] = str(audit_path)
+
+    if diagnose_misses:
+        _LAST_PROFILE["cap_removed_by_pass"] = _cap_removed_by_pass(
+            _LAST_PROFILE["miss_audit"]
+        )
+
     return out
+
+
+def _cap_removed_by_pass(audit: pd.DataFrame) -> pd.DataFrame:
+    """Count cap-removed true pairs attributed to each blocking pass."""
+    if audit.empty:
+        return pd.DataFrame(
+            {
+                "pass": PASSES,
+                "cap_removed_true_pairs": np.zeros(len(PASSES), dtype=np.int64),
+            }
+        )
+
+    cap = audit[audit["diagnosis"] == "cap_removed"]
+    return pd.DataFrame(
+        {
+            "pass": PASSES,
+            "cap_removed_true_pairs": [
+                int((cap[name] == 1).sum()) for name in PASSES
+            ],
+        }
+    )
 
 
 def _print_profile() -> None:
@@ -982,6 +1210,7 @@ def _print_profile() -> None:
         f"addr_tfidf_fit_seconds={p['addr_tfidf_fit_seconds']:.2f}"
     )
     print(f"PROFILE peak_rss_gb={p['peak_rss_bytes'] / (1024**3):.3f}")
+    print(f"PROFILE sparse_topk_path={p.get('sparse_topk_path', 'unknown')}")
     print(f"PROFILE input_records={p['input_records']:,}")
     print(
         "PROFILE full_test_record_multiplier="
@@ -995,6 +1224,33 @@ def _print_profile() -> None:
     if isinstance(p.get("countries"), pd.DataFrame):
         print("PROFILE countries")
         print(p["countries"].to_string(index=False))
+
+    if p.get("diagnose_misses"):
+        print("MISS_DIAGNOSIS")
+        miss_diag = p.get("miss_diagnosis")
+        if isinstance(miss_diag, pd.DataFrame) and not miss_diag.empty:
+            summary = (
+                miss_diag.groupby("diagnosis", as_index=False)["count"]
+                .sum()
+                .sort_values("diagnosis")
+            )
+            total = int(summary["count"].sum())
+            summary["fraction_of_missed"] = (
+                summary["count"] / max(total, 1)
+            ).astype(np.float64)
+            print(summary.to_string(index=False))
+            print(f"total_missed_true_pairs={total:,}")
+        else:
+            print("No missed true pairs found.")
+
+        print("MISS_DIAGNOSIS cap_removed_by_pass")
+        cap_by_pass = p.get("cap_removed_by_pass")
+        if isinstance(cap_by_pass, pd.DataFrame):
+            print(cap_by_pass.to_string(index=False))
+
+        audit_path = p.get("miss_audit_path")
+        if audit_path:
+            print(f"MISS_AUDIT_PATH {audit_path}")
 
 
 def _truth_pass_table(
@@ -1033,11 +1289,40 @@ if __name__ == "__main__":
     ap.add_argument("--sparse-query-chunk", type=int, default=4096)
     ap.add_argument("--profile", action="store_true")
     ap.add_argument(
+        "--require-sparse-topn",
+        action="store_true",
+        help="Verify sparse_dot_topn before doing any blocking work.",
+    )
+    ap.add_argument(
+        "--diagnose-misses",
+        action="store_true",
+        help=(
+            "On dev/train, classify missed true pairs as no_pass versus "
+            "cap_removed and write a miss-audit parquet."
+        ),
+    )
+    ap.add_argument(
+        "--miss-audit-path",
+        default=None,
+        help="Optional output path for the blocking miss-audit parquet.",
+    )
+    ap.add_argument(
         "--emb-path",
         default=None,
         help="Optional embedding candidate parquet; CLI defaults to data/interim/{split}_cand_emb.parquet.",
     )
     a = ap.parse_args()
+
+    if a.require_sparse_topn:
+        try:
+            import sparse_dot_topn
+
+            print(f"SPARSE_DOT_TOPN_VERSION={sparse_dot_topn.__version__}")
+        except Exception as exc:
+            raise SystemExit(
+                "sparse_dot_topn is unavailable. Install: "
+                "pip install sparse_dot_topn==1.2.0"
+            ) from exc
 
     emb_path = a.emb_path
     if emb_path is None:
@@ -1046,7 +1331,19 @@ if __name__ == "__main__":
             emb_path = str(candidate)
 
     norm = load(a.split, "norm")
-    cli_truth = load(a.split, "gt") if a.split in ("dev", "train") else None
+    report_passes = bool(a.profile or a.diagnose_misses)
+    cli_truth = (
+        load(a.split, "gt")
+        if a.split in ("dev", "train") and report_passes
+        else None
+    )
+
+    miss_audit_path = a.miss_audit_path
+    if a.diagnose_misses and miss_audit_path is None:
+        candidates_path = Path(config.interim(a.split, "candidates"))
+        miss_audit_path = str(
+            candidates_path.with_name(f"{a.split}_blocking_miss_audit.parquet")
+        )
 
     c = generate_candidates(
         norm,
@@ -1062,6 +1359,9 @@ if __name__ == "__main__":
         sparse_query_chunk=a.sparse_query_chunk,
         emb_path=emb_path,
         truth=cli_truth,
+        report_passes=report_passes,
+        diagnose_misses=a.diagnose_misses,
+        miss_audit_path=miss_audit_path,
     )
     out_path = config.interim(a.split, "candidates")
     c.to_parquet(out_path, index=False)
@@ -1085,6 +1385,25 @@ if __name__ == "__main__":
             print(report_table.to_string(index=False))
         else:
             print("No pre-cap pass report available.")
+
+        if a.diagnose_misses:
+            print("CLASSIFIED_MISSED_TRUE_PAIRS")
+            audit = _LAST_PROFILE.get("miss_audit")
+            if isinstance(audit, pd.DataFrame) and not audit.empty:
+                print(
+                    audit[
+                        [
+                            "country", "s1_rid", "cand_rid", "diagnosis",
+                            "raw_rank", "block_score", "proposed_by",
+                        ]
+                    ]
+                    .head(30)
+                    .sort_values(["country", "s1_rid", "cand_rid"])
+                    .to_string(index=False)
+                )
+                print("CLASSIFIED_MISSED_TRUE_PAIRS: 30 shown (limit=30)")
+            else:
+                print("CLASSIFIED_MISSED_TRUE_PAIRS: 0")
 
         norm_for_misses = load(
             a.split,

@@ -162,5 +162,5 @@ Every stage already has a working simple version (v0) in the repo; each owner re
 ## Status (Sidharth keeps this current)
 - v0 of every stage is in main and passes a synthetic end-to-end test (`python -m pytest tests -q`).
 - Confirmed: each S2/S3 record belongs to at most one S1 entity.
-- Still to check on full train (scripts/eda_checks.py): do matched records always share the country label?
+- Confirmed on full train (scripts/eda_checks.py): matched records always share the country label (0 of 7,638,365 true pairs cross countries), so blocking may stay within one country label.
 - Before Saturday embeddings: confirm PyTorch+CUDA installs on Python 3.14 for the RTX 5060; if not, make a separate 3.12 env for embeddings only.

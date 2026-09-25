@@ -8,9 +8,10 @@ import json
 import runpy
 import sys
 import time
-from pathlib import Path
 
 import psutil
+
+from ber import config
 
 
 def peak_gb() -> float:
@@ -31,5 +32,5 @@ if __name__ == "__main__":
     line = {"time": time.strftime("%Y-%m-%d %H:%M"), "cmd": "stage", "module": module, "args": " ".join(args),
             "sec": round(time.time() - t), "peak_gb": peak_gb()}
     print(f"[timed] {module} {' '.join(args)}: {line['sec']}s, peak {line['peak_gb']} GB")
-    with open(Path(__file__).resolve().parents[1] / "experiments" / "results.jsonl", "a") as f:
+    with open(config.RESULTS, "a") as f:
         f.write(json.dumps(line) + "\n")

@@ -99,7 +99,8 @@ def test_end_to_end_synthetic(tmp_path):
     rnd = random.Random(0)
     _write_split(tmp_path, "train", 3000, rnd, ["US", "India"])
     _write_split(tmp_path, "test", 800, rnd, ["US", "India", "France"])
-    env = dict(os.environ, BER_DATA_DIR=str(tmp_path), BER_OUTPUT_DIR=str(tmp_path / "out"))
+    env = dict(os.environ, BER_DATA_DIR=str(tmp_path), BER_OUTPUT_DIR=str(tmp_path / "out"),
+               BER_RESULTS=str(tmp_path / "results.jsonl"))
     run = lambda *a: subprocess.run([sys.executable, "-m", *a], env=env, check=True, capture_output=True, text=True)
     run("ber.io_utils", "build", "--split", "train")
     run("ber.io_utils", "build", "--split", "test")

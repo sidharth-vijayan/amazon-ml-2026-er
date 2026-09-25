@@ -109,7 +109,7 @@ def run_train(split: str, tag: str, redo: set, sample: float = 1.0) -> None:
     line = {"time": time.strftime("%Y-%m-%d %H:%M"), "tag": tag, "split": split, "commit": _commit(),
             "blocking": blk, "best_recipe": best, "val": results[best], "n_features": len(booster.feature_name()),
             "stages": STAGE_LOG, "peak_rss_gb": _peak_gb()}
-    log = config.REPO / "experiments" / "results.jsonl"
+    log = config.RESULTS
     log.parent.mkdir(exist_ok=True)
     with open(log, "a") as f:
         f.write(json.dumps(line) + "\n")
@@ -132,7 +132,7 @@ def run_predict(split: str, tag: str, recipe: str, redo: set) -> None:
         print("validator:", "PASS" if run_validator(out) else "FAILED or not run")
     line = {"time": time.strftime("%Y-%m-%d %H:%M"), "cmd": "predict", "tag": tag, "split": split,
             "commit": _commit(), "recipe": recipe, "stages": STAGE_LOG, "n_matches": len(matches)}
-    with open(config.REPO / "experiments" / "results.jsonl", "a") as f:
+    with open(config.RESULTS, "a") as f:
         f.write(json.dumps(line) + "\n")
     print("stage times:", json.dumps(STAGE_LOG))
 

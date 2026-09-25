@@ -17,6 +17,7 @@ VALIDATOR = DATA / "raw" / "student_resource" / "utils" / "validate_submission.p
 INTERIM = DATA / "interim"
 MODELS = DATA / "models"
 OUTPUT = Path(os.environ.get("BER_OUTPUT_DIR", REPO / "output"))
+RESULTS = Path(os.environ.get("BER_RESULTS", REPO / "experiments" / "results.jsonl"))   # run log (tests redirect it)
 
 SEED = 42
 N_FOLDS = 5          # S1 entities are hashed into folds; fold 0 is validation

@@ -9,3 +9,4 @@ Every experiment that changes a number gets a row. Every leaderboard submission 
 | 2026-09-25 18:27 | Sidharth | sub-0925-1 (v0) | test | first submission: v0 model, recipe o2o+ef; test stages normalize 82s/4.5GB, blocking 551s/11.3GB (38.2M pairs), features 388s/11.8GB, predict 610s/11.9GB | 0.86957 (dev) | 0.8825 (dev) | 0.759 (23:51) | 72263fd |
 | 2026-09-26 00:08 | Sidharth | v1f | dev | features v1 (Harshvardhan), blocking v0 | 0.87172 | 0.8825 | - | 4c7c043 |
 | 2026-09-26 00:20 | Sidharth | rehearsal | mid | features v1, blocking v0; 19 min, peak 9.9 GB (blocking 112s/6.5GB, features 484s/8.2GB, train 523s/9.9GB) | 0.83483 | 0.8501 (recall 0.708, 21.7 cands/S1) | - | 1b93d81 |
+| 2026-09-26 00:58 | Sidharth | full_v1 | train (sample 0.4) | features v1, blocking v0; 37 min, peak 13.5 GB (norm 71s, blocking 633s/13.4GB 46.2M pairs, features 632s, train 702s) | 0.77015 (test mix 0.7623) | 0.7899 (recall 0.618, 20.9 cands/S1) | - | 1b93d81 |

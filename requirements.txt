@@ -12,3 +12,4 @@ psutil>=5.9            # memory logging (BSD)
 # indic-transliteration  Indic script -> Latin (MIT)
 # sentence-transformers  embeddings (Apache 2.0)  + torch from pytorch.org
 # faiss-cpu            nearest-neighbour search (MIT)
+sparse_dot_topn==1.2.0

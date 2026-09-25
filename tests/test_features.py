@@ -1,0 +1,44 @@
+"""Directional checks for pair features and optional normalization columns."""
+import numpy as np
+import pandas as pd
+
+from ber.features import compute_features
+
+
+def test_feature_directions_and_missing_values():
+    """An exact name and address should score above an unrelated candidate."""
+    s1 = 10_000_000_001
+    c1, c2 = 20_000_000_001, 30_000_000_001
+    norm = pd.DataFrame({
+        "rid": [s1, c1, c2], "src": [1, 2, 3],
+        "name_norm": ["jex first focus", "jex first", "other shop"],
+        "name_core": ["jex first focus", "jex first", "other shop"],
+        "legal_form": ["ltd", "ltd", ""],
+        "addr_norm": ["53 main rd paris", "53 main rd paris", ""],
+        "addr_numbers": ["53", "53", ""],
+        "postcode": ["", "", ""], "state": ["", "", ""],
+        "script": ["LATIN", "LATIN", "LATIN"],
+    })
+    cands = pd.DataFrame({"s1_rid": [s1, s1], "cand_rid": [c1, c2],
+                          "p_name": [1, 0], "block_score": [0.9, 0.2]})
+    f = compute_features(cands, norm, step=1)
+    assert f.loc[0, "f_name_core_tset"] > f.loc[1, "f_name_core_tset"]
+    assert f.loc[0, "f_cand_words_in_s1"] == 1
+    assert f.loc[0, "f_num_jaccard"] == 1
+    assert f.loc[1, "f_cand_addr_empty"] == 1
+    assert f.loc[0, "f_legal_status"] == 1
+    assert f.loc[1, "f_legal_status"] == -1
+    assert f.loc[0, "f_block_rank"] == 1
+    assert all(np.issubdtype(f[c].dtype, np.number) for c in f if c.startswith("f_"))
+
+
+def test_alt_name_and_optional_columns():
+    """Alternate names can rescue a dissimilar primary name without optional columns."""
+    norm = pd.DataFrame({"rid": [10_000_000_001, 20_000_000_001], "src": [1, 2],
+                         "name_norm": ["best infotech", "dovacira"],
+                         "name_alt": ["", "best infotech"]})
+    cands = pd.DataFrame({"s1_rid": [10_000_000_001],
+                          "cand_rid": [20_000_000_001], "block_score": [0.1]})
+    f = compute_features(cands, norm)
+    assert f.loc[0, "f_name_norm_ratio"] == 100
+    assert "f_addr_norm_tset" not in f

@@ -5,6 +5,7 @@ multi-pass blocking → pair features → LightGBM → decision layer (threshold
 Team context, rules and module contracts: see [AGENTS.md](AGENTS.md).
 
 ## Setup
+Python 3.11 or newer (lead machine uses 3.14; exact version pinned in the final README).
 ```
 python -m venv .venv
 .venv\Scripts\activate            # Windows  (macOS/Linux: source .venv/bin/activate)

@@ -127,7 +127,7 @@ Every stage already has a working simple version (v0) in the repo; each owner re
   pair_recall, entities_fully_covered, ceiling_f05 and candidates per S1 (mean, p95).
 
 11. CODE RULES
-- Python 3.11, pandas + pyarrow, numpy, rapidfuzz, scikit-learn, LightGBM. On Windows, guard any
+- Python 3.11 or newer (lead machine uses 3.14), pandas + pyarrow, numpy, rapidfuzz, scikit-learn, LightGBM. On Windows, guard any
   multiprocessing with if __name__ == "__main__":.
 - Scale: test has 12M records and tens of millions of candidate pairs. Vectorise; never loop over rows in
   plain Python unless chunked and parallel; use rapidfuzz.process.cpdist(..., workers=-1) for pairwise
@@ -163,3 +163,4 @@ Every stage already has a working simple version (v0) in the repo; each owner re
 - v0 of every stage is in main and passes a synthetic end-to-end test (`python -m pytest tests -q`).
 - Confirmed: each S2/S3 record belongs to at most one S1 entity.
 - Still to check on full train (scripts/eda_checks.py): do matched records always share the country label?
+- Before Saturday embeddings: confirm PyTorch+CUDA installs on Python 3.14 for the RTX 5060; if not, make a separate 3.12 env for embeddings only.

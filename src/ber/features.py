@@ -1,87 +1,194 @@
-"""Pair features (v0 baseline; owner: Harshvardhan).
-
-Contract: compute_features(cands, norm) -> DataFrame with s1_rid, cand_rid and feature columns
-named f_*. Every f_* column is numeric (float32 or int8). No country one-hot: France is test-only,
-so features must mean the same thing in any country.
-
-CLI: python -m ber.features --split dev
-"""
+"""Country independent, chunked pair features. CLI: python -m ber.features --split dev."""
 import argparse
+import math
+import re
+import time
+from collections import Counter
 
 import numpy as np
 import pandas as pd
 from rapidfuzz import fuzz, process
-from rapidfuzz.distance import JaroWinkler
+from rapidfuzz.distance import JaroWinkler, Levenshtein
 
 from . import config
 from .io_utils import load
 
-_STR_COLS = ["name_norm", "name_core", "legal_form", "addr_norm", "addr_numbers", "postcode", "script"]
+WEB = re.compile(r"(?:^@|\bwww\.|\.[a-z]{2,}(?:\b|/))", re.I)
 
 
-def _sim(a, b, scorer) -> np.ndarray:
-    """Element-wise similarity of two equal-length string lists, 0-100, multithreaded."""
-    return process.cpdist(a, b, scorer=scorer, workers=-1).astype(np.float32)
+def _get(look, col, ids):
+    """Retrieve optional string values for record IDs."""
+    return (look[col].reindex(ids).fillna("").astype(str).to_numpy() if col in look
+            else np.full(len(ids), "", dtype=object))
 
 
-def _block(a: pd.DataFrame, b: pd.DataFrame) -> dict:
-    """Features for aligned rows a[i] (S1) and b[i] (candidate)."""
-    f = {}
-    for col in ["name_norm", "name_core"]:
-        x, y = a[col].tolist(), b[col].tolist()
-        f[f"f_{col}_tset"] = _sim(x, y, fuzz.token_set_ratio)
-        f[f"f_{col}_tsort"] = _sim(x, y, fuzz.token_sort_ratio)
-        f[f"f_{col}_ratio"] = _sim(x, y, fuzz.ratio)
-        f[f"f_{col}_partial"] = _sim(x, y, fuzz.partial_ratio)
-        f[f"f_{col}_jw"] = _sim(x, y, JaroWinkler.normalized_similarity) * 100
-    x, y = a["addr_norm"].tolist(), b["addr_norm"].tolist()
-    f["f_addr_tset"] = _sim(x, y, fuzz.token_set_ratio)
-    f["f_addr_tsort"] = _sim(x, y, fuzz.token_sort_ratio)
-    f["f_addr_partial"] = _sim(x, y, fuzz.partial_ratio)
-    f["f_num_tset"] = _sim(a["addr_numbers"].tolist(), b["addr_numbers"].tolist(), fuzz.token_set_ratio)
-
-    av, bv = a.to_dict("series"), b.to_dict("series")
-    def both(col):
-        return (av[col].to_numpy() != "") & (bv[col].to_numpy() != "")
-    def same(col):
-        return av[col].to_numpy() == bv[col].to_numpy()
-    f["f_legal_same"] = (both("legal_form") & same("legal_form")).astype(np.int8)
-    f["f_legal_conflict"] = (both("legal_form") & ~same("legal_form")).astype(np.int8)
-    f["f_post_same"] = (both("postcode") & same("postcode")).astype(np.int8)
-    f["f_post_conflict"] = (both("postcode") & ~same("postcode")).astype(np.int8)
-    f["f_num_same"] = (both("addr_numbers") & same("addr_numbers")).astype(np.int8)
-    f["f_addr_missing"] = ((av["addr_norm"].to_numpy() == "") | (bv["addr_norm"].to_numpy() == "")).astype(np.int8)
-    f["f_script_diff"] = (~same("script")).astype(np.int8)
-    la, lb = av["name_norm"].str.len().to_numpy(), bv["name_norm"].str.len().to_numpy()
-    f["f_name_len_ratio"] = (np.minimum(la, lb) / np.maximum(np.maximum(la, lb), 1)).astype(np.float32)
-    return f
+def _sim(a, b, scorer, scale=1):
+    """Calculate aligned RapidFuzz scores, treating missing text as no evidence."""
+    v = process.cpdist(a.tolist(), b.tolist(), scorer=scorer,
+                       workers=-1, dtype=np.float32) * scale
+    v[(a == "") | (b == "")] = 0
+    return v.astype(np.float32, copy=False)
 
 
-def compute_features(cands: pd.DataFrame, norm: pd.DataFrame, step: int = 1_000_000) -> pd.DataFrame:
-    """Features for every candidate pair, computed in chunks to bound memory."""
-    look = norm.set_index("rid")[_STR_COLS]
-    out = []
-    for i in range(0, len(cands), step):
-        c = cands.iloc[i:i + step]
-        a, b = look.loc[c["s1_rid"]], look.loc[c["cand_rid"]]
-        out.append(pd.DataFrame(_block(a, b), index=c.index))
-    f = pd.concat(out) if out else pd.DataFrame(index=cands.index)
-    base = cands[["s1_rid", "cand_rid"]].copy()
-    base["f_cand_src"] = (cands["cand_rid"] // config.RID_BASE).astype(np.int8)
-    for p in [c for c in cands.columns if c.startswith("p_")]:
-        base[f"f_{p}"] = cands[p].astype(np.int8)
-    base["f_block_score"] = cands["block_score"].astype(np.float32)
-    g = cands.groupby("s1_rid")["block_score"]
-    base["f_block_rank"] = g.rank(ascending=False, method="first").astype(np.float32)
-    base["f_n_cands"] = g.transform("size").astype(np.float32)
-    base["f_block_gap"] = (g.transform("max") - cands["block_score"]).astype(np.float32)
-    return pd.concat([base, f], axis=1)
+def _status(a, b):
+    """Encode missing, conflict and same as -1, 0 and 1."""
+    return np.where((a == "") | (b == ""), -1, np.where(a == b, 1, 0)).astype(np.int8)
+
+
+def _idf(norm):
+    """Count each S1 name word once per record to get split-level IDF."""
+    col = "name_core" if "name_core" in norm else "name_norm"
+    if col not in norm:
+        return {}
+    names = norm.loc[norm["src"] == 1, col].fillna("").astype(str)
+    counts = Counter(w for name in names for w in set(name.split()))
+    return {w: math.log1p((len(names) + 1) / (n + 1)) for w, n in counts.items()}
+
+
+def _sets(a, b, idf, prefix):
+    """Compute set overlap for aligned strings within one bounded chunk."""
+    n = len(a)
+    x = [set(v.split()) for v in a]
+    y = [set(v.split()) for v in b]
+    jac = np.zeros(n, np.float32)
+    cand_share = np.zeros(n, np.float32)
+    s1_share = np.zeros(n, np.float32)
+    weighted = np.zeros(n, np.float32)
+    common_n = np.zeros(n, np.float32)
+    longest = np.zeros(n, np.float32)
+    for i, (left, right) in enumerate(zip(x, y)):
+        if not left or not right:
+            continue
+        both = left & right
+        union = left | right
+        jac[i] = len(both) / len(union)
+        cand_share[i] = len(both) / len(right)
+        s1_share[i] = len(both) / len(left)
+        common_n[i] = len(both)
+        longest[i] = max(map(len, both), default=0)
+        if idf:
+            denom = sum(idf.get(w, 1.0) for w in union)
+            weighted[i] = sum(idf.get(w, 1.0) for w in both) / denom if denom else 0
+    if prefix == "word":
+        first = np.fromiter((bool(u and v and u.split()[0] == v.split()[0])
+                             for u, v in zip(a, b)), dtype=np.int8, count=n)
+        return {"f_word_jaccard": jac, "f_cand_words_in_s1": cand_share,
+                "f_s1_words_in_cand": s1_share, "f_word_idf_overlap": weighted,
+                "f_first_word_equal": first}
+    return {"f_num_jaccard": jac, "f_num_shared": common_n,
+            "f_num_s1_share": s1_share, "f_num_longest": longest}
+
+
+def _chunk(look, sids, cids, idf):
+    """Calculate all available text features for one aligned pair chunk."""
+    out = {}
+    for col in ("name_norm", "name_core", "name_compact"):
+        if col not in look:
+            continue
+        a, b = _get(look, col, sids), _get(look, col, cids)
+        aa = _get(look, "name_alt", sids) if "name_alt" in look else None
+        bb = _get(look, "name_alt", cids) if "name_alt" in look else None
+        for suffix, scorer, scale in (
+            ("ratio", fuzz.ratio, 1), ("tset", fuzz.token_set_ratio, 1),
+            ("tsort", fuzz.token_sort_ratio, 1), ("partial", fuzz.partial_ratio, 1),
+            ("jw", JaroWinkler.normalized_similarity, 100),
+            ("lev", Levenshtein.normalized_similarity, 100),
+        ):
+            val = _sim(a, b, scorer, scale)
+            if aa is not None:
+                np.maximum(val, _sim(aa, b, scorer, scale), out=val)
+                np.maximum(val, _sim(a, bb, scorer, scale), out=val)
+                np.maximum(val, _sim(aa, bb, scorer, scale), out=val)
+            out[f"f_{col}_{suffix}"] = val
+    name_col = "name_core" if "name_core" in look else "name_norm"
+    if name_col in look:
+        a, b = _get(look, name_col, sids), _get(look, name_col, cids)
+        out.update(_sets(a, b, idf, "word"))
+        la = np.fromiter(map(len, a), dtype=np.float32, count=len(a))
+        lb = np.fromiter(map(len, b), dtype=np.float32, count=len(b))
+        out["f_name_len_ratio"] = np.minimum(la, lb) / np.maximum(np.maximum(la, lb), 1)
+        out["f_name_word_count_diff"] = np.fromiter(
+            (abs(len(x.split()) - len(y.split())) for x, y in zip(a, b)),
+            dtype=np.float32, count=len(a))
+    if "legal_form" in look:
+        out["f_legal_status"] = _status(_get(look, "legal_form", sids),
+                                         _get(look, "legal_form", cids))
+    web_col = "name_raw" if "name_raw" in look else "name_norm"
+    if web_col in look:
+        a, b = _get(look, web_col, sids), _get(look, web_col, cids)
+        out["f_is_web"] = (pd.Series(a).str.contains(WEB).to_numpy() |
+                           pd.Series(b).str.contains(WEB).to_numpy()).astype(np.int8)
+    if "script" in look:
+        a, b = _get(look, "script", sids), _get(look, "script", cids)
+        out["f_script_diff"] = ((a != "") & (b != "") & (a != b)).astype(np.int8)
+    for col in ("addr_norm", "addr_street"):
+        if col not in look:
+            continue
+        a, b = _get(look, col, sids), _get(look, col, cids)
+        for suffix, scorer in (("tset", fuzz.token_set_ratio),
+                               ("tsort", fuzz.token_sort_ratio),
+                               ("partial", fuzz.partial_ratio)):
+            out[f"f_{col}_{suffix}"] = _sim(a, b, scorer)
+    if "addr_numbers" in look:
+        out.update(_sets(_get(look, "addr_numbers", sids),
+                         _get(look, "addr_numbers", cids), {}, "num"))
+    for col in ("postcode", "state"):
+        if col in look:
+            out[f"f_{col}_status"] = _status(_get(look, col, sids), _get(look, col, cids))
+    if "places" in look:
+        a, b = _get(look, "places", sids), _get(look, "places", cids)
+        out["f_places_jaccard"] = _sets(a, b, {}, "num")["f_num_jaccard"]
+    if "addr_norm" in look:
+        out["f_s1_addr_empty"] = (_get(look, "addr_norm", sids) == "").astype(np.int8)
+        out["f_cand_addr_empty"] = (_get(look, "addr_norm", cids) == "").astype(np.int8)
+    return out
+
+
+def compute_features(cands: pd.DataFrame, norm: pd.DataFrame,
+                     step: int = 100_000) -> pd.DataFrame:
+    """Build numeric pair and blocking features in chunks with optional columns."""
+    look = norm.set_index("rid")
+    if not look.index.is_unique:
+        raise ValueError("norm contains duplicate rid values")
+    idf = _idf(norm)
+    s1_pop = (norm.loc[norm["src"] == 1, "name_core"].value_counts()
+              if "name_core" in norm else None)
+    addr_pop = (norm.loc[norm["src"] != 1, "addr_norm"].value_counts()
+                if "addr_norm" in norm else None)
+    parts = []
+    for start in range(0, len(cands), step):
+        c = cands.iloc[start:start + step]
+        sids = c["s1_rid"].to_numpy(np.int64)
+        cids = c["cand_rid"].to_numpy(np.int64)
+        part = pd.DataFrame({"s1_rid": sids, "cand_rid": cids})
+        for key, value in _chunk(look, sids, cids, idf).items():
+            part[key] = value
+        if s1_pop is not None:
+            part["f_s1_name_popularity"] = pd.Series(_get(look, "name_core", sids)).map(s1_pop).fillna(0).to_numpy(np.float32)
+        if addr_pop is not None:
+            part["f_cand_addr_popularity"] = pd.Series(_get(look, "addr_norm", cids)).map(addr_pop).fillna(0).to_numpy(np.float32)
+        part["f_cand_src"] = (cids // config.RID_BASE).astype(np.int8)
+        for col in (p for p in c if p.startswith("p_")):
+            part[f"f_{col}"] = c[col].to_numpy(np.int8)
+        if "block_score" in c:
+            part["f_block_score"] = c["block_score"].to_numpy(np.float32)
+        parts.append(part)
+    result = pd.concat(parts, ignore_index=True) if parts else cands[["s1_rid", "cand_rid"]].copy()
+    if "block_score" in cands and len(result):
+        grouped = result.groupby("s1_rid", sort=False)["f_block_score"]
+        result["f_block_rank"] = grouped.rank(ascending=False, method="first").to_numpy(np.float32)
+        result["f_n_cands"] = grouped.transform("size").to_numpy(np.float32)
+        result["f_block_gap"] = (grouped.transform("max") - result["f_block_score"]).to_numpy(np.float32)
+    return result
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--split", required=True)
-    a = ap.parse_args()
-    feats = compute_features(load(a.split, "candidates"), load(a.split, "norm"))
-    feats.to_parquet(config.interim(a.split, "features"), index=False)
-    print(f"{a.split}_features: {feats.shape}")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--split", required=True)
+    args = parser.parse_args()
+    started = time.perf_counter()
+    features = compute_features(load(args.split, "candidates"), load(args.split, "norm"))
+    features.to_parquet(config.interim(args.split, "features"), index=False)
+    seconds = time.perf_counter() - started
+    print(f"{args.split}_features: {features.shape}, {seconds:.1f}s, "
+          f"{seconds * 1_000_000 / max(len(features), 1):.1f}s/million pairs")

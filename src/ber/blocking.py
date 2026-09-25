@@ -541,6 +541,7 @@ def _generate_country(
     timings: dict[str, float] | None = None,
     truth: pd.DataFrame | None = None,
     pass_reports: list[pd.DataFrame] | None = None,
+    miss_diagnostics: list[pd.DataFrame] | None = None,
 ) -> pd.DataFrame:
     """Generate the complete union of blocking passes for one country."""
     if df.empty:
@@ -708,6 +709,20 @@ def _generate_country(
     )
     out = raw_union.groupby("s1_rid", sort=False).head(int(top_k)).copy()
 
+    if truth is not None and miss_diagnostics is not None:
+        truth_country = truth[
+            truth["s1_rid"].isin(s1["rid"])
+            & truth["cand_rid"].isin(oth["rid"])
+        ][["s1_rid", "cand_rid"]].drop_duplicates()
+        if not truth_country.empty:
+            classified = _classify_truth_coverage(
+                raw_union,
+                out,
+                truth_country,
+                pass_names=PASSES,
+            )
+            miss_diagnostics.append(classified)
+
     cols = ["s1_rid", "cand_rid", *PASSES, "block_score"]
     out = out[cols]
     out["s1_rid"] = out["s1_rid"].astype(np.int64)
@@ -750,6 +765,86 @@ def _pass_diagnostics(
             }
         )
     return pd.DataFrame(rows)
+
+
+def _classify_truth_coverage(
+    raw_union: pd.DataFrame,
+    final_candidates: pd.DataFrame,
+    truth: pd.DataFrame,
+    *,
+    pass_names: Iterable[str],
+) -> pd.DataFrame:
+    """Classify each truth pair as recovered, cap-removed, or missed by all passes.
+
+    The classification must be made against the pre-final-cap union.  A pair is
+    ``no_pass`` when it never appeared in that union, ``cap_removed`` when it was
+    proposed by at least one pass but removed by the final per-S1 cap, and
+    ``recovered`` when it survived into the final candidate table.
+    """
+    truth_pairs = truth[["s1_rid", "cand_rid"]].drop_duplicates().copy()
+    if truth_pairs.empty:
+        return truth_pairs.assign(miss_reason=pd.Series(dtype="string"))
+
+    raw_cols = ["s1_rid", "cand_rid", *pass_names]
+    raw = raw_union.reindex(columns=raw_cols, fill_value=0).drop_duplicates(
+        ["s1_rid", "cand_rid"]
+    )
+    # The merge indicator cleanly distinguishes a pair absent from the pre-cap union
+    # from a pair present with zero on some individual pass flag.
+    covered = truth_pairs.merge(
+        raw,
+        on=["s1_rid", "cand_rid"],
+        how="left",
+        indicator=True,
+    )
+    covered["pre_cap_found"] = covered["_merge"].eq("both")
+    covered = covered.drop(columns="_merge")
+
+    final_keys = final_candidates[["s1_rid", "cand_rid"]].drop_duplicates().assign(
+        final_found=True
+    )
+    covered = covered.merge(
+        final_keys,
+        on=["s1_rid", "cand_rid"],
+        how="left",
+    )
+    covered["final_found"] = covered["final_found"].eq(True)
+    covered["miss_reason"] = np.select(
+        [covered["final_found"], ~covered["pre_cap_found"]],
+        ["recovered", "no_pass"],
+        default="cap_removed",
+    )
+    for name in pass_names:
+        covered[name] = (
+            pd.to_numeric(covered[name], errors="coerce")
+            .fillna(0)
+            .astype(np.int8)
+        )
+    return covered
+
+
+def _diagnostic_summary(classified: pd.DataFrame, pass_names: Iterable[str]) -> dict:
+    """Summarize recovered, cap-removed, and no-pass truth-pair counts."""
+    if classified.empty:
+        return {
+            "truth_pairs": 0,
+            "recovered": 0,
+            "cap_removed": 0,
+            "no_pass": 0,
+            "cap_removed_by_pass": {},
+        }
+    counts = classified["miss_reason"].value_counts()
+    cap = classified[classified["miss_reason"] == "cap_removed"]
+    by_pass = {
+        name: int(cap[name].sum()) for name in pass_names
+    }
+    return {
+        "truth_pairs": int(len(classified)),
+        "recovered": int(counts.get("recovered", 0)),
+        "cap_removed": int(counts.get("cap_removed", 0)),
+        "no_pass": int(counts.get("no_pass", 0)),
+        "cap_removed_by_pass": by_pass,
+    }
 
 
 def _print_misses(
@@ -823,6 +918,7 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
         truth["s1_rid"] = truth["s1_rid"].astype(np.int64)
         truth["cand_rid"] = truth["cand_rid"].astype(np.int64)
     pass_reports: list[pd.DataFrame] = []
+    miss_diagnostics: list[pd.DataFrame] = []
 
     if top_k <= 0:
         raise ValueError("top_k must be positive")
@@ -895,6 +991,7 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
             timings=timings,
             truth=truth,
             pass_reports=pass_reports,
+            miss_diagnostics=miss_diagnostics,
         )
         country_elapsed = _now() - country_t0
         country_parts.append(part)
@@ -952,6 +1049,13 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
                 ]
             )
         ),
+        "miss_diagnostics": (
+            pd.concat(miss_diagnostics, ignore_index=True)
+            if miss_diagnostics
+            else pd.DataFrame(
+                columns=["s1_rid", "cand_rid", *PASSES, "final_found", "miss_reason"]
+            )
+        ),
         "tfidf_name_enabled": bool(name_vec is not None),
         "tfidf_addr_enabled": bool(addr_vec is not None),
         "emb_enabled": bool(emb_path and Path(emb_path).exists()),
@@ -996,6 +1100,17 @@ def _print_profile() -> None:
         print("PROFILE countries")
         print(p["countries"].to_string(index=False))
 
+    diag = p.get("miss_diagnostics")
+    if isinstance(diag, pd.DataFrame) and not diag.empty:
+        summary = _diagnostic_summary(diag, PASSES)
+        print("MISS_DIAGNOSIS")
+        print(
+            "truth_pairs={truth_pairs} recovered={recovered} "
+            "cap_removed={cap_removed} no_pass={no_pass}".format(**summary)
+        )
+        print("MISS_DIAGNOSIS cap_removed_by_pass")
+        print(summary["cap_removed_by_pass"])
+
 
 def _truth_pass_table(
     cands: pd.DataFrame,
@@ -1004,6 +1119,46 @@ def _truth_pass_table(
 ) -> pd.DataFrame:
     """Compute a pass-level diagnostic table from a candidate union."""
     return _pass_diagnostics(cands, truth, pass_names=pass_names)
+
+
+def _print_classified_misses(
+    diagnostics: pd.DataFrame,
+    norm: pd.DataFrame,
+    *,
+    limit: int = 30,
+) -> None:
+    """Print up to `limit` missed truth pairs grouped by why blocking missed them."""
+    if diagnostics.empty:
+        print("CLASSIFIED_MISSED_TRUE_PAIRS: 0")
+        return
+    miss = diagnostics[diagnostics["miss_reason"] != "recovered"].copy()
+    if miss.empty:
+        print("CLASSIFIED_MISSED_TRUE_PAIRS: 0")
+        return
+    info = norm.set_index("rid")
+    rows = []
+    for _, r in miss.head(int(limit)).iterrows():
+        s = info.loc[r["s1_rid"]]
+        c = info.loc[r["cand_rid"]]
+        active = [p for p in PASSES if int(r.get(p, 0)) == 1]
+        rows.append(
+            {
+                "country": s["country"],
+                "miss_reason": r["miss_reason"],
+                "passes_that_proposed": ",".join(active),
+                "s1_rid": int(r["s1_rid"]),
+                "cand_rid": int(r["cand_rid"]),
+                "s1_name": s["name_norm"],
+                "s1_addr": s["addr_norm"],
+                "cand_name": c["name_norm"],
+                "cand_addr": c["addr_norm"],
+            }
+        )
+    out = pd.DataFrame(rows).sort_values(
+        ["miss_reason", "country", "s1_rid", "cand_rid"]
+    )
+    print(f"CLASSIFIED_MISSED_TRUE_PAIRS: {len(out):,} shown (limit={limit})")
+    print(out.to_string(index=False))
 
 
 def _find_ground_truth_path(split: str):
@@ -1033,11 +1188,40 @@ if __name__ == "__main__":
     ap.add_argument("--sparse-query-chunk", type=int, default=4096)
     ap.add_argument("--profile", action="store_true")
     ap.add_argument(
+        "--diagnose-existing",
+        action="store_true",
+        help=(
+            "Report final missed truth pairs from existing candidates without rerunning blocking. "
+            "Exact cap-vs-no-pass classification requires an audit generated by a prior run."
+        ),
+    )
+    ap.add_argument("--diagnostic-limit", type=int, default=30)
+    ap.add_argument(
         "--emb-path",
         default=None,
         help="Optional embedding candidate parquet; CLI defaults to data/interim/{split}_cand_emb.parquet.",
     )
     a = ap.parse_args()
+
+    if a.diagnose_existing:
+        from .evaluate import blocking_report
+
+        existing = Path(config.interim(a.split, "candidates"))
+        if not existing.exists():
+            raise FileNotFoundError(f"Existing candidate file not found: {existing}")
+        if a.split not in ("dev", "train"):
+            raise ValueError("--diagnose-existing requires --split dev or --split train")
+        cand = pd.read_parquet(existing)
+        truth = load(a.split, "gt")
+        s1_records = load(a.split, "records", ["rid", "src", "country"])
+        s1_rids = s1_records.loc[s1_records["src"] == 1, "rid"].to_numpy(dtype=np.int64)
+        print("EXISTING_CANDIDATE_REPORT")
+        print(blocking_report(cand, truth, s1_rids))
+        print(
+            "EXACT_CAUSE_CLASSIFICATION: unavailable from the existing post-cap "
+            "candidate file; rerun once with this version to record pre-cap pass coverage."
+        )
+        raise SystemExit(0)
 
     emb_path = a.emb_path
     if emb_path is None:
@@ -1086,14 +1270,28 @@ if __name__ == "__main__":
         else:
             print("No pre-cap pass report available.")
 
-        norm_for_misses = load(
-            a.split,
-            "norm",
-            [
-                "rid",
-                "country",
-                "name_norm",
-                "addr_norm",
-            ],
-        )
-        _print_misses(c, truth, norm_for_misses, limit=30)
+        diag = _LAST_PROFILE.get("miss_diagnostics")
+        if isinstance(diag, pd.DataFrame) and not diag.empty:
+            diag_path = Path(config.interim(a.split, "candidates")).with_name(
+                f"{a.split}_blocking_miss_audit.parquet"
+            )
+            diag.to_parquet(diag_path, index=False)
+            print(f"MISS_AUDIT: {diag_path}")
+            _print_classified_misses(
+                diag,
+                norm,
+                limit=a.diagnostic_limit,
+            )
+        else:
+            # Fallback for empty truth/dev cases.
+            norm_for_misses = load(
+                a.split,
+                "norm",
+                [
+                    "rid",
+                    "country",
+                    "name_norm",
+                    "addr_norm",
+                ],
+            )
+            _print_misses(c, truth, norm_for_misses, limit=a.diagnostic_limit)

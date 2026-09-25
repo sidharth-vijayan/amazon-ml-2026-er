@@ -7,7 +7,9 @@ import pandas as pd
 
 from ber.blocking import (
     PASSES,
+    _classify_truth_coverage,
     _load_embedding_pass,
+    _diagnostic_summary,
     generate_candidates,
 )
 from ber.evaluate import blocking_report
@@ -226,3 +228,48 @@ def test_blocking_report_compatible():
         "n_pairs",
     }
     assert 0.0 <= report["pair_recall"] <= 1.0
+
+
+def test_miss_diagnosis_distinguishes_cap_removed_from_no_pass():
+    raw_union = pd.DataFrame(
+        {
+            "s1_rid": [1, 1, 1],
+            "cand_rid": [10, 11, 12],
+            "p_core": [1, 0, 0],
+            "p_tok": [0, 1, 0],
+            "p_addr": [0, 0, 0],
+            "p_name_tfidf": [0, 0, 1],
+            "p_compact": [0, 0, 0],
+            "p_addr_tfidf": [0, 0, 0],
+            "p_emb": [0, 0, 0],
+        }
+    )
+    final_candidates = raw_union.iloc[[0]].copy()
+    truth = pd.DataFrame(
+        {
+            "s1_rid": [1, 1, 1, 1],
+            "cand_rid": [10, 11, 12, 13],
+        }
+    )
+
+    classified = _classify_truth_coverage(
+        raw_union,
+        final_candidates,
+        truth,
+        pass_names=PASSES,
+    )
+    got = classified.set_index("cand_rid")["miss_reason"].to_dict()
+    assert got == {
+        10: "recovered",
+        11: "cap_removed",
+        12: "cap_removed",
+        13: "no_pass",
+    }
+    summary = _diagnostic_summary(classified, PASSES)
+    assert summary["truth_pairs"] == 4
+    assert summary["recovered"] == 1
+    assert summary["cap_removed"] == 2
+    assert summary["no_pass"] == 1
+    assert summary["cap_removed_by_pass"]["p_tok"] == 1
+    assert summary["cap_removed_by_pass"]["p_name_tfidf"] == 1
+

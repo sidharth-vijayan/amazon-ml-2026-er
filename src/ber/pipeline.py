@@ -12,7 +12,6 @@ import json
 import subprocess
 import time
 
-import lightgbm as lgb
 import pandas as pd
 import psutil
 
@@ -21,7 +20,7 @@ from .blocking import generate_candidates
 from .evaluate import blocking_report, report
 from .features import compute_features
 from .io_utils import load, run_validator, write_submission
-from .model import add_labels, predict, train
+from .model import add_labels, load_model, predict, train
 from .normalize import normalize_records
 from .split import is_val, sample_mask
 
@@ -93,21 +92,21 @@ def run_train(split: str, tag: str, redo: set, sample: float = 1.0) -> None:
 
     df = add_labels(feats, gt)
     t = time.time()
-    booster = train(df)
+    booster = train(df, norm=norm)
     STAGE_LOG["train"] = {"sec": round(time.time() - t), "rss_gb": _rss_gb(), "peak_gb": _peak_gb(), "rows": len(df)}
     config.MODELS.mkdir(parents=True, exist_ok=True)
-    booster.save_model(str(config.MODELS / f"lgbm_{tag}.txt"))
+    booster.save_model(str(config.MODELS / tag / "model.json"))
 
-    scores = predict(booster, df[is_val(df["s1_rid"].to_numpy())])
+    scores = booster.validation_scores
     results = {r: report(decide.apply(scores, r), gt, val_s1, TEST_MIX) for r in RECIPES}
     for r, m in sorted(results.items(), key=lambda x: -x[1]["f05"]):
         print(f"{r:12s} f05={m['f05']:.5f} P={m['precision_micro']:.4f} R={m['recall_micro']:.4f} "
               f"singletons={m['f05_singletons']:.4f}")
     best = max(results, key=lambda r: results[r]["f05"])
-    (config.MODELS / f"lgbm_{tag}.json").write_text(json.dumps({"recipe": best}))
+    (config.MODELS / tag / "recipe.json").write_text(json.dumps({"recipe": best}))
 
     line = {"time": time.strftime("%Y-%m-%d %H:%M"), "tag": tag, "split": split, "commit": _commit(),
-            "blocking": blk, "best_recipe": best, "val": results[best], "n_features": len(booster.feature_name()),
+            "blocking": blk, "best_recipe": best, "val": results[best], "n_features": len(booster.stage2.feature_name()),
             "stages": STAGE_LOG, "peak_rss_gb": _peak_gb()}
     log = config.RESULTS
     log.parent.mkdir(exist_ok=True)
@@ -119,10 +118,13 @@ def run_train(split: str, tag: str, redo: set, sample: float = 1.0) -> None:
 def run_predict(split: str, tag: str, recipe: str, redo: set) -> None:
     """Score every candidate, apply the decision recipe, write and validate the submission files."""
     norm, cands, feats = _upstream(split, redo)
-    booster = lgb.Booster(model_file=str(config.MODELS / f"lgbm_{tag}.txt"))
-    recipe = recipe or json.loads((config.MODELS / f"lgbm_{tag}.json").read_text())["recipe"]
+    booster = load_model(str(config.MODELS / tag / "model.json"))
+    recipe_path = config.MODELS / tag / "recipe.json"
+    if not recipe_path.exists():
+        recipe_path = config.MODELS / f"lgbm_{tag}.json"
+    recipe = recipe or json.loads(recipe_path.read_text())["recipe"]
     t = time.time()
-    scores = predict(booster, feats)
+    scores = predict(booster, feats, norm=norm)
     matches = decide.apply(scores, recipe)
     STAGE_LOG["predict+decide"] = {"sec": round(time.time() - t), "rss_gb": _rss_gb(), "peak_gb": _peak_gb(), "rows": len(scores)}
     out = config.OUTPUT / f"{split}_{tag}"

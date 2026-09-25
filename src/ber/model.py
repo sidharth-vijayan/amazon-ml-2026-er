@@ -1,47 +1,256 @@
-"""Pair classifier (v0 baseline; owner: Harshvardhan).
+"""Two-stage LightGBM matcher with out-of-fold context and isotonic calibration.
 
-Contract:
-    add_labels(feats, gt) -> feats + `label` (1 if the pair is in the ground truth)
-    train(feats_labeled) -> lightgbm.Booster, trained on non-validation folds, early-stopped on fold 0
-    predict(booster, feats) -> DataFrame s1_rid, cand_rid, prob
-Probabilities must be well calibrated: decide.py's expected-F0.5 optimizer relies on them.
+The public contract remains add_labels(feats, gt), train(df), and predict(model,
+feats). The optional ``norm`` argument supplies sibling name/address evidence.
 """
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+from rapidfuzz import fuzz, process
+from sklearn.isotonic import IsotonicRegression
 
 from . import config
-from .split import is_val
+from .split import fold_of
 
-PARAMS = dict(objective="binary", learning_rate=0.05, num_leaves=127, min_data_in_leaf=100,
-              feature_fraction=0.8, bagging_fraction=0.8, bagging_freq=1, lambda_l2=1.0,
-              seed=config.SEED, verbose=-1, num_threads=0)
+PARAMS = dict(objective="binary", learning_rate=0.05, num_leaves=127,
+              min_data_in_leaf=100, feature_fraction=0.8, bagging_fraction=0.8,
+              bagging_freq=1, lambda_l2=1.0, seed=config.SEED,
+              verbose=-1, num_threads=0)
+PREDICT_CHUNK = 5_000_000
 
 
-def feature_cols(df: pd.DataFrame) -> list:
-    """All model inputs are the f_* columns."""
-    return [c for c in df.columns if c.startswith("f_")]
+def feature_cols(df: pd.DataFrame) -> list[str]:
+    """Return numeric model input columns by their stable f_ prefix."""
+    return [c for c in df if c.startswith("f_")]
 
 
 def add_labels(feats: pd.DataFrame, gt: pd.DataFrame) -> pd.DataFrame:
-    """Label each candidate pair 1 if it is a true match."""
-    t = gt[["s1_rid", "cand_rid"]].assign(label=np.int8(1))
-    out = feats.merge(t, on=["s1_rid", "cand_rid"], how="left")
+    """Label a candidate pair 1 exactly when it appears in ground truth."""
+    labels = gt[["s1_rid", "cand_rid"]].assign(label=np.int8(1))
+    out = feats.merge(labels, on=["s1_rid", "cand_rid"], how="left")
     out["label"] = out["label"].fillna(0).astype(np.int8)
     return out
 
 
-def train(df: pd.DataFrame, rounds: int = 3000) -> lgb.Booster:
-    """Train on folds != VAL_FOLD, early-stop on the validation fold."""
-    cols, val = feature_cols(df), is_val(df["s1_rid"].to_numpy())
-    dtr = lgb.Dataset(df.loc[~val, cols], df.loc[~val, "label"])
-    dva = lgb.Dataset(df.loc[val, cols], df.loc[val, "label"], reference=dtr)
-    return lgb.train(PARAMS, dtr, rounds, valid_sets=[dva],
+def _fit(df: pd.DataFrame, cols: list[str], fit_mask: np.ndarray,
+         valid_mask: np.ndarray, rounds: int) -> lgb.Booster:
+    """Fit one unweighted binary LightGBM with early stopping on held-out rows."""
+    train_set = lgb.Dataset(df.loc[fit_mask, cols], label=df.loc[fit_mask, "label"])
+    valid_set = lgb.Dataset(df.loc[valid_mask, cols], label=df.loc[valid_mask, "label"],
+                            reference=train_set)
+    return lgb.train(PARAMS, train_set, rounds, valid_sets=[valid_set],
                      callbacks=[lgb.early_stopping(100), lgb.log_evaluation(200)])
 
 
-def predict(booster: lgb.Booster, feats: pd.DataFrame) -> pd.DataFrame:
-    """Match probability for every candidate pair."""
-    p = booster.predict(feats[booster.feature_name()], num_threads=0)
-    return pd.DataFrame({"s1_rid": feats["s1_rid"].to_numpy(), "cand_rid": feats["cand_rid"].to_numpy(),
+def _predict_booster(booster: lgb.Booster, feats: pd.DataFrame,
+                     chunk: int = PREDICT_CHUNK) -> np.ndarray:
+    """Predict a booster in bounded chunks without a second full feature copy."""
+    result = np.empty(len(feats), np.float32)
+    cols = booster.feature_name()
+    for start in range(0, len(feats), chunk):
+        end = min(start + chunk, len(feats))
+        result[start:end] = booster.predict(feats.iloc[start:end][cols],
+                                             num_threads=0).astype(np.float32)
+    return result
+
+
+def _top_two(ids: np.ndarray, ranks: np.ndarray,
+             keys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Map each key to its highest and second-highest scored record IDs."""
+    top = pd.DataFrame({"key": keys, "rid": ids, "rank": ranks})
+    first = top.loc[top["rank"] == 1].set_index("key")["rid"]
+    second = top.loc[top["rank"] == 2].set_index("key")["rid"]
+    first_ids = pd.Series(keys).map(first).fillna(0).to_numpy(np.int64)
+    second_ids = pd.Series(keys).map(second).fillna(0).to_numpy(np.int64)
+    return first_ids, second_ids
+
+
+def _sibling_scores(cids: np.ndarray, sibling_ids: np.ndarray,
+                    norm: pd.DataFrame | None, col: str,
+                    chunk: int = 200_000) -> np.ndarray:
+    """Score each candidate against its strongest other sibling on one text field."""
+    result = np.zeros(len(cids), np.float32)
+    if norm is None or col not in norm or not len(cids):
+        return result
+    look = norm.set_index("rid")[col]
+    for start in range(0, len(cids), chunk):
+        end = min(start + chunk, len(cids))
+        a = look.reindex(cids[start:end]).fillna("").astype(str).to_numpy()
+        b = look.reindex(sibling_ids[start:end]).fillna("").astype(str).to_numpy()
+        values = process.cpdist(a.tolist(), b.tolist(), scorer=fuzz.token_set_ratio,
+                                workers=-1, dtype=np.float32)
+        values[(a == "") | (b == "")] = 0
+        result[start:end] = values
+    return result
+
+
+def context_features(feats: pd.DataFrame, probabilities: np.ndarray,
+                     norm: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Compare each pair with competitors of its S1 and candidate record."""
+    if len(feats) != len(probabilities):
+        raise ValueError("one probability is required per candidate pair")
+    p = pd.Series(np.asarray(probabilities, np.float32))
+    if p.empty:
+        return pd.DataFrame(index=feats.index)
+    sids = feats["s1_rid"].to_numpy(np.int64)
+    cids = feats["cand_rid"].to_numpy(np.int64)
+    gs = p.groupby(sids, sort=False)
+    gc = p.groupby(cids, sort=False)
+    s_rank = gs.rank(ascending=False, method="first").to_numpy(np.float32)
+    c_rank = gc.rank(ascending=False, method="first").to_numpy(np.float32)
+    s_best = gs.transform("max").to_numpy(np.float32)
+    c_best = gc.transform("max").to_numpy(np.float32)
+    c_second = p.where(c_rank == 2).groupby(cids, sort=False).transform("max")
+    # transform on the masked series returns its own group index; singleton groups have NaN.
+    c_second = c_second.fillna(0).to_numpy(np.float32)
+    s_high = pd.Series((probabilities > 0.5).astype(np.int8)).groupby(sids, sort=False).transform("sum")
+    first, second = _top_two(cids, s_rank, sids)
+    sibling_ids = np.where(s_rank == 1, second, first)
+    context = pd.DataFrame({
+        "f_ctx_s1_rank": s_rank,
+        "f_ctx_s1_gap": np.asarray(probabilities, np.float32) - s_best,
+        "f_ctx_s1_above_half": s_high.to_numpy(np.float32),
+        "f_ctx_cand_rank": c_rank,
+        "f_ctx_cand_gap": np.asarray(probabilities, np.float32) - c_best,
+        "f_ctx_cand_margin": c_best - c_second,
+        "f_ctx_sibling_name": _sibling_scores(cids, sibling_ids, norm, "name_core"),
+        "f_ctx_sibling_addr": _sibling_scores(cids, sibling_ids, norm, "addr_norm"),
+    })
+    context.index = feats.index
+    return context
+
+
+def calibration_bins(probabilities: np.ndarray, labels: np.ndarray) -> pd.DataFrame:
+    """Summarize predicted and actual match rates in 20 equal-width bins."""
+    p = np.asarray(probabilities, np.float32)
+    y = np.asarray(labels, np.int8)
+    idx = np.minimum((p * 20).astype(np.int8), 19)
+    frame = pd.DataFrame({"bin": idx, "prob": p, "label": y})
+    return frame.groupby("bin", observed=True).agg(
+        n=("label", "size"), predicted=("prob", "mean"), actual=("label", "mean"))
+
+
+@dataclass
+class TwoStageModel:
+    """Four stage-1 fold models, one stage-2 model and optional isotonic curve."""
+
+    stage1: list[lgb.Booster]
+    stage2: lgb.Booster
+    iso_x: np.ndarray | None = None
+    iso_y: np.ndarray | None = None
+    validation_scores: pd.DataFrame | None = None
+
+    def save_model(self, path: str) -> None:
+        """Save every model and calibration curve under the requested model directory."""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        for fold, booster in enumerate(self.stage1, start=1):
+            booster.save_model(str(target.parent / f"stage1_leave_{fold}.txt"))
+        self.stage2.save_model(str(target.parent / "stage2.txt"))
+        target.write_text(json.dumps({"kind": "two_stage", "n_stage1": len(self.stage1),
+                                      "iso_x": self.iso_x.tolist() if self.iso_x is not None else None,
+                                      "iso_y": self.iso_y.tolist() if self.iso_y is not None else None}))
+
+
+def load_model(path: str) -> TwoStageModel | lgb.Booster:
+    """Load a two-stage manifest or an older single-stage LightGBM model."""
+    target = Path(path)
+    if not target.exists():
+        legacy = target.parent.parent / f"lgbm_{target.parent.name}.txt"
+        return lgb.Booster(model_file=str(legacy))
+    meta = json.loads(target.read_text())
+    return TwoStageModel(
+        [lgb.Booster(model_file=str(target.parent / f"stage1_leave_{fold}.txt"))
+         for fold in range(1, meta["n_stage1"] + 1)],
+        lgb.Booster(model_file=str(target.parent / "stage2.txt")),
+        np.asarray(meta["iso_x"], np.float32) if meta["iso_x"] is not None else None,
+        np.asarray(meta["iso_y"], np.float32) if meta["iso_y"] is not None else None,
+    )
+
+
+def _calibrate(p: np.ndarray, x: np.ndarray | None,
+               y: np.ndarray | None) -> np.ndarray:
+    """Interpolate a fitted isotonic curve, or leave predictions unchanged."""
+    return np.interp(p, x, y).astype(np.float32) if x is not None else p
+
+
+def train(df: pd.DataFrame, rounds: int = 3000,
+          norm: pd.DataFrame | None = None) -> TwoStageModel:
+    """Fit four stage-1 OOF models, context model, and held-out calibrator."""
+    cols = feature_cols(df)
+    folds = fold_of(df["s1_rid"].to_numpy())
+    labels = df["label"].to_numpy(np.int8)
+    oof = np.empty(len(df), np.float32)
+    stage1 = []
+    val = folds == config.VAL_FOLD
+    for held in range(1, config.N_FOLDS):
+        mask = folds == held
+        fit = (~val) & (~mask)
+        print(f"stage 1: leave out fold {held} ({mask.sum():,} pairs)")
+        booster = _fit(df, cols, fit, mask, rounds)
+        oof[mask] = _predict_booster(booster, df.loc[mask, cols])
+        stage1.append(booster)
+    oof[val] = 0
+    for booster in stage1:
+        oof[val] += _predict_booster(booster, df.loc[val, cols]) / len(stage1)
+    print("building stage-2 context")
+    context = context_features(df, oof, norm)
+    all_cols = cols + list(context.columns)
+    stage2_frame = pd.concat([df[cols], context], axis=1)
+    stage2_frame["label"] = labels
+    stage2 = _fit(stage2_frame, all_cols, ~val, val, rounds)
+    raw = _predict_booster(stage2, stage2_frame.loc[val, all_cols])
+    bins = calibration_bins(raw, labels[val])
+    print("stage-2 calibration bins:")
+    print(bins.to_string())
+    busy = bins[(bins["n"] >= 100) & (bins["predicted"] >= 0.05)
+                & (bins["predicted"] <= 0.95)]
+    needs_iso = bool(((busy["predicted"] - busy["actual"]).abs() > 0.02).any())
+    iso_x = iso_y = None
+    calibrated = raw.copy()
+    if needs_iso:
+        iso = IsotonicRegression(out_of_bounds="clip")
+        iso.fit(raw, labels[val])
+        iso_x = iso.X_thresholds_.astype(np.float32)
+        iso_y = iso.y_thresholds_.astype(np.float32)
+        # Cross-fit the displayed validation probabilities across two S1 groups.
+        v_sids = df.loc[val, "s1_rid"].to_numpy(np.int64)
+        side = (v_sids % 2) == 0
+        if side.any() and (~side).any() and labels[val][side].sum() and labels[val][~side].sum():
+            for held_side in (False, True):
+                fit = side != held_side
+                local = IsotonicRegression(out_of_bounds="clip").fit(raw[fit], labels[val][fit])
+                calibrated[side == held_side] = local.predict(raw[side == held_side]).astype(np.float32)
+        print("isotonic calibration fitted on fold 0; validation uses cross-fit curve")
+    else:
+        print("isotonic calibration skipped: busy-bin error <= 0.02")
+    ids = df.loc[val, ["s1_rid", "cand_rid"]].reset_index(drop=True)
+    ids["prob"] = calibrated
+    return TwoStageModel(stage1, stage2, iso_x, iso_y, ids)
+
+
+def predict(booster: TwoStageModel | lgb.Booster, feats: pd.DataFrame,
+            norm: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Predict calibrated pair probabilities with the two-stage model."""
+    if isinstance(booster, lgb.Booster):
+        p = _predict_booster(booster, feats)
+    else:
+        p = np.zeros(len(feats), np.float32)
+        for first in booster.stage1:
+            p += _predict_booster(first, feats) / len(booster.stage1)
+        context = context_features(feats, p, norm)
+        cols = booster.stage2.feature_name()
+        p2 = np.empty(len(feats), np.float32)
+        for start in range(0, len(feats), PREDICT_CHUNK):
+            end = min(start + PREDICT_CHUNK, len(feats))
+            chunk = pd.concat([feats.iloc[start:end].reset_index(drop=True),
+                               context.iloc[start:end].reset_index(drop=True)], axis=1)
+            p2[start:end] = booster.stage2.predict(chunk[cols], num_threads=0).astype(np.float32)
+        p = _calibrate(p2, booster.iso_x, booster.iso_y)
+    return pd.DataFrame({"s1_rid": feats["s1_rid"].to_numpy(np.int64),
+                         "cand_rid": feats["cand_rid"].to_numpy(np.int64),
                          "prob": p.astype(np.float32)})

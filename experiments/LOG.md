@@ -18,3 +18,4 @@ Every experiment that changes a number gets a row. Every leaderboard submission 
 | 2026-09-26 14:21 | Sidharth | blocking v3 | mid | keys + compact + address anchors + pruned address TF-IDF (max_df 0.01), S1 chunked: 763s, peak 7.2 GB | - | 0.9476 (recall 0.888; India 0.774, US 0.963) | - | 4bfb34a |
 | 2026-09-26 14:36 | Sidharth | blocking v3 + cross-script ranking | mid | cross-script pairs ranked by address: 753s, peak 7.2 GB | - | 0.9781 (recall 0.936; India 0.895, US 0.963; 22.7 cands/S1) | - | 7bd8935 |
 | 2026-09-26 14:40 | Sidharth | stage-0 pruner (Harshvardhan) k=10 m=3 | mid | on v3 candidates: 22.7 -> 7.0 cands/S1, recall loss 0.0008; 313s, 6.6 GB | - | - | - | aed532f |
+| 2026-09-26 16:55 | Sidharth | normalize v1 (Shankhadeep, b02a095) | dev | blocking v3 on dev: v0 norm recall 0.9515 (India 0.918, US 0.974) vs v1 norm 0.9481 (India 0.913, US 0.972); v1 dev normalize 28s, 0.6 GB; not merged | - | - | - | b02a095 |

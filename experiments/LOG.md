@@ -13,3 +13,8 @@ Every experiment that changes a number gets a row. Every leaderboard submission 
 | 2026-09-26 01:54 | Sidharth | full_v1 predict | test | test predict, recipe ef; 55 min (features 1218s/15.2GB, predict+decide 1695s), validator PASS; not yet submitted | 0.77015 | 0.7899 | - | 1b93d81 |
 | 2026-09-26 10:23 | Sidharth | v2m | dev | features v2 + two-stage model (Harshvardhan), blocking v0 | 0.87559 (P 0.9973) | 0.8825 | - | c7a2d2d |
 | 2026-09-26 13:15 | Sidharth | sub-0926-1 (full_v1) | test | full_v1 model (features v1, blocking v0), recipe ef | 0.77015 (full train) | 0.7899 | 0.771 (rank 1782) | 1b93d81 |
+| 2026-09-26 11:34 | Sidharth | blocking v2 (Shubham), name TF-IDF off | mid | blocking only: 4184s, peak 9.7 GB; too slow for full data (India address search > 80 min on full train, stopped) | - | 0.9841 (recall 0.955, 25.3 cands/S1) | - | 372576a |
+| 2026-09-26 13:15 | Sidharth | Harshvardhan address keys | mid | blocking only: 574s, peak 14.8 GB | - | 0.9454 (recall 0.883, 22.2 cands/S1) | - | 9dc5fc3 |
+| 2026-09-26 14:21 | Sidharth | blocking v3 | mid | keys + compact + address anchors + pruned address TF-IDF (max_df 0.01), S1 chunked: 763s, peak 7.2 GB | - | 0.9476 (recall 0.888; India 0.774, US 0.963) | - | 4bfb34a |
+| 2026-09-26 14:36 | Sidharth | blocking v3 + cross-script ranking | mid | cross-script pairs ranked by address: 753s, peak 7.2 GB | - | 0.9781 (recall 0.936; India 0.895, US 0.963; 22.7 cands/S1) | - | 7bd8935 |
+| 2026-09-26 14:40 | Sidharth | stage-0 pruner (Harshvardhan) k=10 m=3 | mid | on v3 candidates: 22.7 -> 7.0 cands/S1, recall loss 0.0008; 313s, 6.6 GB | - | - | - | aed532f |

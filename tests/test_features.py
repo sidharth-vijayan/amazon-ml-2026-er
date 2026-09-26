@@ -42,3 +42,34 @@ def test_alt_name_and_optional_columns():
     f = compute_features(cands, norm)
     assert f.loc[0, "f_name_norm_ratio"] == 100
     assert "f_addr_norm_tset" not in f
+
+
+def test_number_nesting_and_first_token_change():
+    """Number equality, nesting and missingness stay distinct; only first name token changes."""
+    base = 10_000_000_001
+    candidates = [20_000_000_001, 20_000_000_002, 20_000_000_003, 20_000_000_004]
+    norm = pd.DataFrame({
+        "rid": [base, *candidates], "src": [1, 2, 2, 2, 2],
+        "name_core": ["alpha bakery", "beta bakery", "alpha bakery",
+                      "beta cafe", "alpha bakery"],
+        "addr_numbers": ["53 7", "7 53", "53 7 21", "99", ""],
+    })
+    cands = pd.DataFrame({"s1_rid": [base] * 4, "cand_rid": candidates})
+    f = compute_features(cands, norm, step=2)
+    assert f["f_num_exact"].tolist() == [1, 0, 0, 0]
+    assert f["f_num_nested"].tolist() == [1, 1, 0, 0]
+    assert f["f_num_min_diff"].tolist() == [-1, 14, 46, -1]
+    assert f["f_name_first_token_only_diff"].tolist() == [1, 0, 0, 0]
+
+
+def test_small_name_edit_and_shifted_house_number():
+    """One altered name token and a shifted house number get explicit signals."""
+    base, candidate = 10_000_000_011, 20_000_000_011
+    norm = pd.DataFrame({"rid": [base, candidate], "src": [1, 2],
+                         "name_core": ["orbis resorts group", "orbiz resorts group"],
+                         "addr_numbers": ["1 3037", "1 3044"]})
+    cands = pd.DataFrame({"s1_rid": [base], "cand_rid": [candidate]})
+    f = compute_features(cands, norm)
+    assert f.loc[0, "f_name_one_token_edit_1_2"] == 1
+    assert f.loc[0, "f_name_first_token_only_diff"] == 1
+    assert f.loc[0, "f_num_min_diff"] == 7

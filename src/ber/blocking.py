@@ -29,6 +29,7 @@ Mid-pack (1/3 of train, real density) union recall before the cap, US: 0.972 (v0
 CLI: python -m ber.blocking --split dev
 """
 import argparse
+import json
 import os
 import time
 from collections import Counter
@@ -162,6 +163,8 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
     BER_PRUNER_M (3). On the mid pack this cut 22.7 -> 7.0 candidates per S1 for 0.0008 recall.
     """
     pruner_tag = kw.pop("pruner_tag", None) or os.environ.get("BER_PRUNER_TAG", "")
+    # BER_BLOCK_KW, e.g. {"top_k": 40, "tfidf_top_k": 5}, overrides _generate_country defaults (recall vs size)
+    kw = {**json.loads(os.environ.get("BER_BLOCK_KW", "{}")), **kw}
     cols = ["rid", "src", "country", "name_norm", "name_core", "addr_norm", "addr_numbers"]
     norm = norm.assign(script=norm["script"].astype(str)) if "script" in norm else norm.assign(script="")
     cols.append("script")

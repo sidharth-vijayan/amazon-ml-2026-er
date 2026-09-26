@@ -50,11 +50,12 @@ def cheap_features(cands: pd.DataFrame, norm: pd.DataFrame,
                    step: int = CHUNK) -> pd.DataFrame:
     """Build bounded, country-neutral stage-0 features without full pair features."""
     pass_cols = sorted(c for c in cands if c.startswith("p_"))
-    cols = [*pass_cols, "block_score", *NAME_SCORES, *NUMBER_SCORES]
+    phon = "name_phon" in norm              # script-independent name key (ber.translit), when available
+    cols = [*pass_cols, "block_score", *NAME_SCORES, *NUMBER_SCORES, *(["phon_ratio"] if phon else [])]
     if cands.empty:
         return pd.DataFrame({col: np.array([], np.float32) for col in cols})
     name_col = "name_core" if "name_core" in norm else "name_norm"
-    look = norm.set_index("rid")[[name_col, "addr_numbers"]]
+    look = norm.set_index("rid")[[name_col, "addr_numbers", *(["name_phon"] if phon else [])]]
     if not look.index.is_unique:
         raise ValueError("norm contains duplicate rid values")
     out = {col: np.empty(len(cands), np.float32) for col in cols}
@@ -73,6 +74,12 @@ def cheap_features(cands: pd.DataFrame, norm: pd.DataFrame,
                                     workers=-1, dtype=np.float32)
             values[(names_a == "") | (names_b == "")] = 0
             out[col][start:end] = values
+        if phon:
+            pa = left["name_phon"].astype(str).str.replace(" ", "", regex=False).to_numpy()
+            pb = right["name_phon"].astype(str).str.replace(" ", "", regex=False).to_numpy()
+            values = process.cpdist(pa.tolist(), pb.tolist(), scorer=fuzz.ratio, workers=-1, dtype=np.float32)
+            values[(pa == "") | (pb == "")] = 0
+            out["phon_ratio"][start:end] = values
         nums = _number_features(left["addr_numbers"].astype(str).to_numpy(),
                                 right["addr_numbers"].astype(str).to_numpy())
         for j, col in enumerate(NUMBER_SCORES):

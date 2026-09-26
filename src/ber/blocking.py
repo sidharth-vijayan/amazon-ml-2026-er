@@ -15,6 +15,12 @@ Passes (all within the same country label; every key pass drops keys shared by >
     p_addr_words shared pair of long address words (missing or changed number, invented trade names)
     p_addr_tfidf reverse search: each S2/S3 address keeps its 3 nearest S1 addresses by character 3-gram
                  TF-IDF cosine, ignoring patterns in > 1% of S1 addresses (they dominate the cost)
+    p_phon       identical phonetic name key after sorting its words (ber.translit: catches Indian-script
+                 names such as "बेस्ट इंफोटेक" = "Best Infotech")
+    p_name_tfidf reverse search on the phonetic name without spaces (typos, glued website names,
+                 records with empty addresses): each S2/S3 keeps its 3 nearest S1 names
+Address anchors use each record's rarest address words (document frequency >= 2), not its longest ones,
+so common region/state words ("Nouvelle-Aquitaine", "Maharashtra") no longer crowd out street names.
 Scaling: key passes are hash joins (linear); the TF-IDF search is one sparse top-k product per country.
 S2/S3-side tables are built once per country and S1 is processed in chunks, so memory stays bounded.
 The union is scored with a cheap string similarity and capped at top_k candidates per S1.
@@ -25,6 +31,7 @@ CLI: python -m ber.blocking --split dev
 import argparse
 import os
 import time
+from collections import Counter
 from itertools import combinations
 
 import numpy as np
@@ -36,7 +43,8 @@ from sparse_dot_topn import sp_matmul_topn
 from . import config
 from .io_utils import load
 
-PASSES = ["p_core", "p_tok", "p_addr", "p_compact", "p_addr_word", "p_addr_words", "p_addr_tfidf"]
+PASSES = ["p_core", "p_tok", "p_addr", "p_compact", "p_addr_word", "p_addr_words", "p_addr_tfidf",
+          "p_phon", "p_name_tfidf"]
 
 
 def _sorted_words(s: pd.Series) -> pd.Series:
@@ -51,10 +59,12 @@ def _tokens(df: pd.DataFrame) -> pd.DataFrame:
     return t.drop_duplicates(["rid", "tok"])[["rid", "country", "tok"]]
 
 
-def _anchor_keys(df: pd.DataFrame, mode: str, step: int = 100_000) -> pd.DataFrame:
+def _anchor_keys(df: pd.DataFrame, mode: str, step: int = 100_000, word_df: dict | None = None) -> pd.DataFrame:
     """Hashed (rid, key) address anchors that stay rare even when their parts are common words.
 
-    mode "num_word":  one of the 2 longest address numbers x one of the 4 longest address words
+    Words are the record's 4 rarest address words by word_df (words seen only once cannot link anything
+    and are skipped); without word_df, its 4 longest words.
+    mode "num_word":  one of the 2 longest address numbers x one of the 4 chosen address words
     mode "word_pair": a pair of the 4 longest address words (address with a missing or changed number)
     Keys are only compared within one process run, so Python's per-process string hash is fine here.
     """
@@ -63,8 +73,12 @@ def _anchor_keys(df: pd.DataFrame, mode: str, step: int = 100_000) -> pd.DataFra
         part = df.iloc[start:start + step]
         keys = []
         for rid, nums, addr in zip(part["rid"], part["addr_numbers"], part["addr_norm"]):
-            words = sorted({w for w in addr.split() if len(w) >= 4 and w.isalpha()},
-                           key=lambda x: (-len(x), x))[:4]
+            cands = {w for w in addr.split() if len(w) >= 4 and w.isalpha()}
+            if word_df is None:
+                words = sorted(cands, key=lambda x: (-len(x), x))[:4]
+            else:
+                words = sorted((w for w in cands if word_df.get(w, 0) >= 2),
+                               key=lambda x: (word_df[x], -len(x), x))[:4]
             if mode == "num_word":
                 top_nums = sorted(set(nums.split()), key=lambda x: (-len(x), x))[:2]
                 anchors = ((n, w) for n in top_nums for w in words)
@@ -76,6 +90,38 @@ def _anchor_keys(df: pd.DataFrame, mode: str, step: int = 100_000) -> pd.DataFra
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame({"rid": [], "key": []}, dtype=np.int64)
 
 
+def _sparse_topk(ts: pd.Series, to: pd.Series, s1_rids: np.ndarray, oth_rids: np.ndarray, analyzer: str,
+                 max_df: float, top_k: int, query_chunk: int = 1_000_000) -> pd.DataFrame:
+    """Each non-empty query text (S2/S3) keeps its top_k base texts (S1) by character 3-gram TF-IDF cosine.
+
+    Patterns found in more than max_df of the base texts are ignored; they dominate the product's cost.
+    """
+    empty = pd.DataFrame({"s1_rid": [], "cand_rid": []}, dtype=np.int64)
+    ks, ko = (ts != "").to_numpy(), (to != "").to_numpy()
+    if not ks.any() or not ko.any():
+        return empty
+    try:
+        vec = TfidfVectorizer(analyzer=analyzer, ngram_range=(3, 3), min_df=2, max_df=max_df,
+                              dtype=np.float32).fit(ts[ks])
+    except ValueError:                      # tiny corpus: no pattern survives min_df / max_df
+        return empty
+    base_t = vec.transform(ts[ks]).T.tocsr()
+    s1_rids, oth_rids, to = s1_rids[ks], oth_rids[ko], to[ko]
+    out = []
+    for q0 in range(0, len(to), query_chunk):
+        prod = sp_matmul_topn(vec.transform(to.iloc[q0:q0 + query_chunk]), base_t, top_n=top_k,
+                              threshold=0.0, n_threads=os.cpu_count() or 1).tocsr()
+        qi = np.repeat(np.arange(prod.shape[0]), np.diff(prod.indptr))
+        out.append(pd.DataFrame({"s1_rid": s1_rids[prod.indices], "cand_rid": oth_rids[q0:q0 + query_chunk][qi]}))
+    return pd.concat(out, ignore_index=True)
+
+
+def _name_tfidf_pairs(s1: pd.DataFrame, oth: pd.DataFrame, max_df: float = 0.01, top_k: int = 3) -> pd.DataFrame:
+    """Reverse search on phonetic names with spaces removed (glued website names, typos, empty addresses)."""
+    return _sparse_topk(s1["phon_c"], oth["phon_c"], s1["rid"].to_numpy(), oth["rid"].to_numpy(),
+                        "char", max_df, top_k)
+
+
 def _addr_tfidf_pairs(s1: pd.DataFrame, oth: pd.DataFrame, max_df: float = 0.01, top_k: int = 3,
                       query_chunk: int = 1_000_000) -> pd.DataFrame:
     """Reverse search: each S2/S3 address keeps its top_k S1 addresses by character 3-gram TF-IDF cosine.
@@ -84,26 +130,9 @@ def _addr_tfidf_pairs(s1: pd.DataFrame, oth: pd.DataFrame, max_df: float = 0.01,
     little signal and dominate the sparse product's cost (on the mid pack, max_df 0.01 cut the US search
     from ~30 min to ~100 s while the union recall of all passes stayed at 0.97).
     """
-    empty = pd.DataFrame({"s1_rid": [], "cand_rid": []}, dtype=np.int64)
     text = lambda d: (d["addr_norm"].str.strip() + " " + d["addr_numbers"].str.strip()).str.strip()
-    ts, to = text(s1), text(oth)
-    ks, ko = (ts != "").to_numpy(), (to != "").to_numpy()
-    if not ks.any() or not ko.any():
-        return empty
-    try:
-        vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 3), min_df=2, max_df=max_df,
-                              dtype=np.float32).fit(ts[ks])
-    except ValueError:                      # tiny corpus: no pattern survives min_df / max_df
-        return empty
-    base_t = vec.transform(ts[ks]).T.tocsr()
-    s1_rids, oth_rids, to = s1["rid"].to_numpy()[ks], oth["rid"].to_numpy()[ko], to[ko]
-    out = []
-    for q0 in range(0, len(to), query_chunk):
-        prod = sp_matmul_topn(vec.transform(to.iloc[q0:q0 + query_chunk]), base_t, top_n=top_k,
-                              threshold=0.0, n_threads=os.cpu_count() or 1).tocsr()
-        qi = np.repeat(np.arange(prod.shape[0]), np.diff(prod.indptr))
-        out.append(pd.DataFrame({"s1_rid": s1_rids[prod.indices], "cand_rid": oth_rids[q0:q0 + query_chunk][qi]}))
-    return pd.concat(out, ignore_index=True)
+    return _sparse_topk(text(s1), text(oth), s1["rid"].to_numpy(), oth["rid"].to_numpy(), "char_wb",
+                        max_df, top_k, query_chunk)
 
 
 def _col_keys(df: pd.DataFrame, col: str) -> pd.DataFrame:
@@ -121,7 +150,7 @@ def _rare(keys: pd.DataFrame, max_block: int) -> pd.DataFrame:
 def _join(s1_keys: pd.DataFrame, oth_keys: pd.DataFrame) -> pd.DataFrame:
     """All (s1_rid, cand_rid) pairs sharing a key."""
     m = s1_keys.merge(oth_keys, on="key", suffixes=("_s1", "_c"))
-    return pd.DataFrame({"s1_rid": m["rid_s1"].to_numpy(), "cand_rid": m["rid_c"].to_numpy()}).drop_duplicates()
+    return pd.DataFrame({"s1_rid": m["rid_s1"].to_numpy(), "cand_rid": m["rid_c"].to_numpy()})   # union dedups
 
 
 def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
@@ -136,6 +165,8 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
     cols = ["rid", "src", "country", "name_norm", "name_core", "addr_norm", "addr_numbers"]
     norm = norm.assign(script=norm["script"].astype(str)) if "script" in norm else norm.assign(script="")
     cols.append("script")
+    norm = norm if "name_phon" in norm else norm.assign(name_phon="")
+    cols.append("name_phon")
     country = norm["country"].astype(str)
     parts = [_generate_country(norm.loc[country == c, cols], **kw) for c in sorted(country.unique())]
     candidates = (pd.concat(parts, ignore_index=True) if parts else
@@ -157,7 +188,7 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
 
 def _generate_country(df: pd.DataFrame, max_block: int = 200, max_df: int = 50, top_k: int = 25,
                       step: int = 1_000_000, s1_chunk: int = 50_000, tfidf_max_df: float = 0.01,
-                      tfidf_top_k: int = 3) -> pd.DataFrame:
+                      tfidf_top_k: int = 3, name_tfidf_max_df: float = 0.01, name_tfidf_top_k: int = 3) -> pd.DataFrame:
     """Union of all passes for one country, scored with a cheap string similarity, capped at top_k per S1.
 
     The S2/S3-side key tables and the TF-IDF search run once; S1 records are then processed s1_chunk at a
@@ -170,20 +201,27 @@ def _generate_country(df: pd.DataFrame, max_block: int = 200, max_df: int = 50, 
     df["k_compact"] = np.where(compact.str.len() >= 4, df["country"] + "|" + compact, "")
     ndig = df["addr_numbers"].str.replace(" ", "", regex=False).str.len()
     df["k_addr"] = np.where(ndig >= 4, df["country"] + "|" + df["addr_numbers"], "")
+    df["phon_c"] = df["name_phon"].str.replace(" ", "", regex=False)
+    df["k_phon"] = np.where(df["phon_c"].str.len() >= 4, df["country"] + "|" + _sorted_words(df["name_phon"]), "")
+    word_df = Counter()
+    for addr in df["addr_norm"]:
+        word_df.update({w for w in addr.split() if len(w) >= 4 and w.isalpha()})
     s1, oth = df[df["src"] == 1], df[df["src"] > 1]
 
     key_fns = {"p_core": lambda d: _col_keys(d, "k_core"),
                "p_addr": lambda d: _col_keys(d, "k_addr"),
                "p_compact": lambda d: _col_keys(d, "k_compact"),
-               "p_addr_word": lambda d: _anchor_keys(d, "num_word"),
-               "p_addr_words": lambda d: _anchor_keys(d, "word_pair")}
+               "p_phon": lambda d: _col_keys(d, "k_phon"),
+               "p_addr_word": lambda d: _anchor_keys(d, "num_word", word_df=word_df),
+               "p_addr_words": lambda d: _anchor_keys(d, "word_pair", word_df=word_df)}
     oth_keys = {p: _rare(fn(oth), max_block) for p, fn in key_fns.items()}
     ot = _tokens(oth)
     dfreq = ot.groupby(["country", "tok"]).size().rename("df")
     ot = ot.join(dfreq, on=["country", "tok"])
     ot = ot[ot["df"] <= max_df]
     tfidf = _addr_tfidf_pairs(s1, oth, tfidf_max_df, tfidf_top_k)
-    look = df.set_index("rid")[["name_norm", "addr_norm", "script"]]     # only what scoring needs
+    name_tfidf = _name_tfidf_pairs(s1, oth, name_tfidf_max_df, name_tfidf_top_k)
+    look = df.set_index("rid")[["name_norm", "addr_norm", "script", "phon_c"]]     # only what scoring needs
 
     out = []
     for c0 in range(0, len(s1), s1_chunk):
@@ -194,6 +232,7 @@ def _generate_country(df: pd.DataFrame, max_block: int = 200, max_df: int = 50, 
         passes["p_tok"] = (st.merge(ot, on=["country", "tok"], suffixes=("_s1", "_c"))[["rid_s1", "rid_c"]]
                            .set_axis(["s1_rid", "cand_rid"], axis=1))
         passes["p_addr_tfidf"] = tfidf[tfidf["s1_rid"].isin(chunk["rid"])]
+        passes["p_name_tfidf"] = name_tfidf[name_tfidf["s1_rid"].isin(chunk["rid"])]
         out.append(_score_and_cap(passes, look, top_k, step))
         del passes, st
     return pd.concat(out, ignore_index=True) if out else pd.DataFrame(columns=["s1_rid", "cand_rid", *PASSES, "block_score"])
@@ -202,9 +241,10 @@ def _generate_country(df: pd.DataFrame, max_block: int = 200, max_df: int = 50, 
 def _score_and_cap(passes: dict, look: pd.DataFrame, top_k: int, step: int) -> pd.DataFrame:
     """Union the pass pairs, score each with 0.6 * name + 0.4 * address token_set_ratio, keep top_k per S1.
 
-    When the two names are written in different scripts (e.g. Devanagari vs Latin) their string similarity
-    is meaningless, so the address similarity alone ranks the pair; otherwise true matches with identical
-    addresses fall below Latin look-alikes and the top_k cap drops them (98.9% of India misses on mid).
+    The name similarity is the better of token_set_ratio on name_norm and ratio on the phonetic key. When
+    the two names are written in different scripts (e.g. Devanagari vs Latin) the raw similarity is
+    meaningless, so the pair is ranked by max(address, 0.6 * phonetic + 0.4 * address); otherwise true
+    matches with identical addresses fall below Latin look-alikes and the top_k cap drops them.
     """
     allp = pd.concat([p.assign(**{name: np.int8(1)}) for name, p in passes.items()], ignore_index=True)
     allp = allp.groupby(["s1_rid", "cand_rid"], as_index=False)[PASSES].max().fillna(0)
@@ -215,8 +255,12 @@ def _score_and_cap(passes: dict, look: pd.DataFrame, top_k: int, step: int) -> p
         a, b = look.loc[part["s1_rid"]], look.loc[part["cand_rid"]]
         name = process.cpdist(a["name_norm"].tolist(), b["name_norm"].tolist(), scorer=fuzz.token_set_ratio, workers=-1)
         addr = process.cpdist(a["addr_norm"].tolist(), b["addr_norm"].tolist(), scorer=fuzz.token_set_ratio, workers=-1)
+        pa, pb = a["phon_c"].tolist(), b["phon_c"].tolist()
+        phon = process.cpdist(pa, pb, scorer=fuzz.ratio, workers=-1)
+        phon[(np.array(pa) == "") | (np.array(pb) == "")] = 0
         cross_script = a["script"].to_numpy() != b["script"].to_numpy()
-        scores.append(np.where(cross_script, addr, 0.6 * name + 0.4 * addr))
+        scores.append(np.where(cross_script, np.maximum(addr, 0.6 * phon + 0.4 * addr),
+                               0.6 * np.maximum(name, phon) + 0.4 * addr))
     allp["block_score"] = np.concatenate(scores) if scores else np.array([], dtype=float)
     allp = allp.sort_values(["s1_rid", "block_score"], ascending=[True, False])
     return allp.groupby("s1_rid").head(top_k).reset_index(drop=True)

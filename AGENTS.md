@@ -164,3 +164,6 @@ Every stage already has a working simple version (v0) in the repo; each owner re
 - Confirmed: each S2/S3 record belongs to at most one S1 entity.
 - Confirmed on full train (scripts/eda_checks.py): matched records always share the country label (0 of 7,638,365 true pairs cross countries), so blocking may stay within one country label.
 - Before Saturday embeddings: confirm PyTorch+CUDA installs on Python 3.14 for the RTX 5060; if not, make a separate 3.12 env for embeddings only.
+- v4 (Sun 27 Sep): normalize adds `name_phon` (ber.translit.phonetic: Indic-script transliteration + phonetic key,
+  shared by English and Indian-script spellings). Blocking adds passes p_phon and p_name_tfidf and picks each
+  record's rarest address words for anchors. features.py uses name_phon; the stage-0 pruner adds phon_ratio.

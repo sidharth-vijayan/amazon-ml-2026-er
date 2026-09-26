@@ -9,6 +9,8 @@ Contract: normalize_records(records) returns records plus these string columns:
     addr_numbers  sorted unique numbers in the address (leading zeros stripped), space-joined
     city, state   "" until parsing is implemented
     script        "LATIN" or the first non-Latin script seen in the name (e.g. "DEVANAGARI")
+    name_phon     script-independent phonetic key of the name (ber.translit.phonetic), so that
+                  "Best Infotech Ltd" and "बेस्ट इंफोटेक लिमिटेड" both give "bst anftk"
 
 CLI: python -m ber.normalize --split dev     # reads {split}_records, writes {split}_norm
 """
@@ -22,6 +24,7 @@ import pandas as pd
 
 from . import config
 from .io_utils import load
+from .translit import phonetic
 
 _LATIN_MARKS = re.compile("[\u0300-\u036f]")      # accents on Latin letters only; Indic vowel signs are safe
 # ASCII punctuation, general punctuation block, Latin-1 symbols, Devanagari danda. NOT \W: it would
@@ -42,6 +45,11 @@ ADDR_ABBR = {
     "street": "st", "road": "rd", "avenue": "ave", "av": "ave", "boulevard": "blvd", "bd": "blvd",
     "drive": "dr", "lane": "ln", "court": "ct", "place": "pl", "highway": "hwy", "parkway": "pkwy",
     "apartment": "apt", "suite": "ste", "number": "no", "north": "n", "south": "s", "east": "e", "west": "w",
+    # "ST" is also wrongly expanded to "SAINT" in the data (and French "Saint-Nazaire" / "St-Nazaire")
+    "saint": "st", "sainte": "ste",
+    # French street types (France is only in test): full word and common abbreviation -> one token
+    "rue": "r", "impasse": "imp", "chemin": "ch", "che": "ch", "route": "rte", "allee": "all",
+    "quai": "qu", "cours": "crs", "faubourg": "fg", "square": "sq", "residence": "res", "batiment": "bat",
 }
 
 
@@ -78,13 +86,13 @@ def norm_addr(raw: str) -> tuple:
     return " ".join(toks), post, " ".join(nums)
 
 
-COLS = ["name_norm", "name_core", "legal_form", "addr_norm", "postcode", "addr_numbers", "script"]
+COLS = ["name_norm", "name_core", "legal_form", "addr_norm", "postcode", "addr_numbers", "script", "name_phon"]
 
 
 def _chunk_frame(args) -> pd.DataFrame:
     """Normalize one chunk in a worker and return it as a compact DataFrame (not Python tuples)."""
     names, addrs = args
-    rows = [(*norm_name(n), *norm_addr(a), script_of(n)) for n, a in zip(names, addrs)]
+    rows = [(*norm_name(n), *norm_addr(a), script_of(n), phonetic(n)) for n, a in zip(names, addrs)]
     return pd.DataFrame(rows, columns=COLS)
 
 

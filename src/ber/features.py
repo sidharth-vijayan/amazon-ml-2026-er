@@ -118,7 +118,7 @@ def _one_token_small_edit(a, b):
 def _chunk(look, sids, cids, idf):
     """Calculate all available text features for one aligned pair chunk."""
     out = {}
-    for col in ("name_norm", "name_core", "name_compact"):
+    for col in ("name_norm", "name_core", "name_compact", "name_phon"):   # name_phon: script-independent key
         if col not in look:
             continue
         a, b = _get(look, col, sids), _get(look, col, cids)
@@ -185,7 +185,7 @@ def _chunk(look, sids, cids, idf):
 def compute_features(cands: pd.DataFrame, norm: pd.DataFrame,
                      step: int = 50_000) -> pd.DataFrame:
     """Build numeric pair and blocking features in preallocated chunked arrays."""
-    lookup_cols = [col for col in ("name_norm", "name_core", "name_compact",
+    lookup_cols = [col for col in ("name_norm", "name_core", "name_compact", "name_phon",
                    "name_alt", "name_raw", "legal_form", "script", "addr_norm",
                    "addr_street", "addr_numbers", "postcode", "state", "places")
                    if col in norm]

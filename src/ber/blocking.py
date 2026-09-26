@@ -161,6 +161,10 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
     Stage 0 (optional, Harshvardhan's ber.pruner): with BER_PRUNER_TAG set, a tiny LightGBM on cheap
     blocking signals keeps pairs in both the S1's top BER_PRUNER_K (10) and the candidate's top
     BER_PRUNER_M (3). On the mid pack this cut 22.7 -> 7.0 candidates per S1 for 0.0008 recall.
+    With BER_PRUNER_INLINE=1 the pruner already scores each S1 chunk inside blocking, so the per-S1
+    cap (top_k, by the cheap block_score) can be large (e.g. 100) without holding every pair in
+    memory: each chunk keeps its S1s' top BER_PRUNER_INLINE_KEEP (15) pairs by pruner score, and the
+    final top-k / top-m selection runs on those. The cheap cap caused ~90% of the remaining misses.
     """
     pruner_tag = kw.pop("pruner_tag", None) or os.environ.get("BER_PRUNER_TAG", "")
     # BER_BLOCK_KW, e.g. {"top_k": 40, "tfidf_top_k": 5}, overrides _generate_country defaults (recall vs size)
@@ -171,16 +175,22 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
     norm = norm if "name_phon" in norm else norm.assign(name_phon="")
     cols.append("name_phon")
     country = norm["country"].astype(str)
-    parts = [_generate_country(norm.loc[country == c, cols], **kw) for c in sorted(country.unique())]
-    candidates = (pd.concat(parts, ignore_index=True) if parts else
-                  pd.DataFrame(columns=["s1_rid", "cand_rid", *PASSES, "block_score"]))
+    booster = None
     if pruner_tag:
         import lightgbm as lgb
 
         from .pruner import cheap_features, model_path, score_pruner, select_candidates
-        started = time.perf_counter()
         booster = lgb.Booster(model_file=str(model_path(pruner_tag)))
-        scores = score_pruner(booster, cheap_features(candidates, norm))
+    inline = booster is not None and os.environ.get("BER_PRUNER_INLINE", "") == "1"
+    if inline:
+        kw["prune"] = (booster, int(os.environ.get("BER_PRUNER_INLINE_KEEP", "15")))
+    parts = [_generate_country(norm.loc[country == c, cols], **kw) for c in sorted(country.unique())]
+    candidates = (pd.concat(parts, ignore_index=True) if parts else
+                  pd.DataFrame(columns=["s1_rid", "cand_rid", *PASSES, "block_score"]))
+    if pruner_tag:
+        started = time.perf_counter()
+        scores = (candidates.pop("prune_score").to_numpy() if inline and "prune_score" in candidates
+                  else score_pruner(booster, cheap_features(candidates, norm)))
         before = len(candidates)
         candidates = select_candidates(candidates, scores, int(os.environ.get("BER_PRUNER_K", "10")),
                                        int(os.environ.get("BER_PRUNER_M", "3")))
@@ -191,7 +201,8 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
 
 def _generate_country(df: pd.DataFrame, max_block: int = 200, max_df: int = 50, top_k: int = 25,
                       step: int = 1_000_000, s1_chunk: int = 50_000, tfidf_max_df: float = 0.01,
-                      tfidf_top_k: int = 3, name_tfidf_max_df: float = 0.01, name_tfidf_top_k: int = 3) -> pd.DataFrame:
+                      tfidf_top_k: int = 3, name_tfidf_max_df: float = 0.01, name_tfidf_top_k: int = 3,
+                      prune: tuple | None = None) -> pd.DataFrame:
     """Union of all passes for one country, scored with a cheap string similarity, capped at top_k per S1.
 
     The S2/S3-side key tables and the TF-IDF search run once; S1 records are then processed s1_chunk at a
@@ -236,9 +247,28 @@ def _generate_country(df: pd.DataFrame, max_block: int = 200, max_df: int = 50, 
                            .set_axis(["s1_rid", "cand_rid"], axis=1))
         passes["p_addr_tfidf"] = tfidf[tfidf["s1_rid"].isin(chunk["rid"])]
         passes["p_name_tfidf"] = name_tfidf[name_tfidf["s1_rid"].isin(chunk["rid"])]
-        out.append(_score_and_cap(passes, look, top_k, step))
+        part = _score_and_cap(passes, look, top_k, step)
+        if prune is not None:                          # stage-0 pruner inside the chunk loop
+            part = _prune_chunk(part, df, *prune)
+        out.append(part)
         del passes, st
     return pd.concat(out, ignore_index=True) if out else pd.DataFrame(columns=["s1_rid", "cand_rid", *PASSES, "block_score"])
+
+
+def _prune_chunk(part: pd.DataFrame, df: pd.DataFrame, booster, keep: int) -> pd.DataFrame:
+    """Score one chunk's capped pairs with the stage-0 pruner and keep each S1's best `keep` pairs.
+
+    The pruner score is kept in a prune_score column for the final top-k / top-m selection.
+    """
+    from .pruner import cheap_features, score_pruner
+    if part.empty:
+        return part.assign(prune_score=np.float32([]))
+    rids = np.union1d(part["s1_rid"].to_numpy(), part["cand_rid"].to_numpy())
+    sub = df[df["rid"].isin(rids)]
+    score = score_pruner(booster, cheap_features(part, sub))
+    part = part.assign(prune_score=score)
+    rank = part.groupby("s1_rid", sort=False)["prune_score"].rank(ascending=False, method="first")
+    return part[rank.to_numpy() <= keep].reset_index(drop=True)
 
 
 def _score_and_cap(passes: dict, look: pd.DataFrame, top_k: int, step: int) -> pd.DataFrame:

@@ -80,3 +80,42 @@ def test_cross_script_pair_ranked_by_address():
     })
     found = generate_candidates(norm, top_k=1)
     assert found["cand_rid"].tolist() == [20_000_000_001]
+
+
+class _FakePruner:
+    """Stand-in for a LightGBM pruner: scores a pair by its cheap block_score."""
+
+    def feature_name(self):
+        """The pruner reads only block_score."""
+        return ["block_score"]
+
+    def predict(self, frame, num_threads=0):
+        """Higher block score -> higher pruner score."""
+        return frame["block_score"].to_numpy() / 100.0
+
+
+def test_inline_pruning_matches_post_hoc_selection(monkeypatch):
+    """With nothing cut early, pruning inside the chunk loop keeps the same pairs as pruning afterwards."""
+    import numpy as np
+    import ber.blocking as blocking
+    import ber.pruner as pruner
+    rng = np.random.default_rng(1)
+    words = ["alpha", "beta", "gamma", "delta", "omega", "sigma"]
+    n = 80
+    norm = pd.DataFrame({
+        "rid": [10_000_000_000 + i for i in range(n)] + [20_000_000_000 + i for i in range(n)],
+        "src": [1] * n + [2] * n, "country": ["Example"] * (2 * n),
+        "name_core": [" ".join(rng.choice(words, 2)) for _ in range(2 * n)],
+        "addr_norm": [f"{rng.integers(1, 9)} {' '.join(rng.choice(words, 3))}" for _ in range(2 * n)],
+    })
+    norm["name_norm"] = norm["name_core"]
+    norm["addr_numbers"] = norm["addr_norm"].str.split().str[0]
+    monkeypatch.setattr(pruner.lgb, "Booster", lambda model_file=None: _FakePruner())
+    monkeypatch.setattr(pruner, "model_path", lambda tag: "unused")
+    monkeypatch.setenv("BER_PRUNER_TAG", "fake")
+    key = ["s1_rid", "cand_rid"]
+    post = blocking.generate_candidates(norm, s1_chunk=9)[key].sort_values(key).reset_index(drop=True)
+    monkeypatch.setenv("BER_PRUNER_INLINE", "1")
+    monkeypatch.setenv("BER_PRUNER_INLINE_KEEP", "1000")
+    inline = blocking.generate_candidates(norm, s1_chunk=9)[key].sort_values(key).reset_index(drop=True)
+    pd.testing.assert_frame_equal(post, inline)

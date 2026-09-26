@@ -65,3 +65,18 @@ def test_s1_chunking_gives_same_candidates():
     whole = generate_candidates(norm).sort_values(key).reset_index(drop=True)
     chunked = generate_candidates(norm, s1_chunk=7).sort_values(key).reset_index(drop=True)
     pd.testing.assert_frame_equal(whole, chunked)
+
+
+def test_cross_script_pair_ranked_by_address():
+    """A Devanagari-name record at the identical address outranks a Latin look-alike elsewhere."""
+    norm = pd.DataFrame({
+        "rid": [10_000_000_001, 20_000_000_001, 20_000_000_002], "src": [1, 2, 2],
+        "country": ["Example"] * 3,
+        "name_norm": ["baba impex", "बाबा इम्पेक्स", "baba impex"],
+        "name_core": ["baba impex", "बाबा इम्पेक्स", "baba impex"],
+        "addr_norm": ["plot 5105 vinchurni road", "plot 5105 vinchurni road", "7788 harbour lane"],
+        "addr_numbers": ["5105", "5105", "7788"],
+        "script": ["LATIN", "DEVANAGARI", "LATIN"],
+    })
+    found = generate_candidates(norm, top_k=1)
+    assert found["cand_rid"].tolist() == [20_000_000_001]

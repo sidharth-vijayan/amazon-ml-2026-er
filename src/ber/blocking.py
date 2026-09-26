@@ -127,6 +127,8 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
     """Candidates for every S1 record. Runs one country label at a time to keep peak memory low
     (records never match across country labels)."""
     cols = ["rid", "src", "country", "name_norm", "name_core", "addr_norm", "addr_numbers"]
+    norm = norm.assign(script=norm["script"].astype(str)) if "script" in norm else norm.assign(script="")
+    cols.append("script")
     country = norm["country"].astype(str)
     parts = [_generate_country(norm.loc[country == c, cols], **kw) for c in sorted(country.unique())]
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["s1_rid", "cand_rid", *PASSES, "block_score"])
@@ -160,7 +162,7 @@ def _generate_country(df: pd.DataFrame, max_block: int = 200, max_df: int = 50, 
     ot = ot.join(dfreq, on=["country", "tok"])
     ot = ot[ot["df"] <= max_df]
     tfidf = _addr_tfidf_pairs(s1, oth, tfidf_max_df, tfidf_top_k)
-    look = df.set_index("rid")[["name_norm", "addr_norm"]]     # only what scoring needs
+    look = df.set_index("rid")[["name_norm", "addr_norm", "script"]]     # only what scoring needs
 
     out = []
     for c0 in range(0, len(s1), s1_chunk):
@@ -177,7 +179,12 @@ def _generate_country(df: pd.DataFrame, max_block: int = 200, max_df: int = 50, 
 
 
 def _score_and_cap(passes: dict, look: pd.DataFrame, top_k: int, step: int) -> pd.DataFrame:
-    """Union the pass pairs, score each with 0.6 * name + 0.4 * address token_set_ratio, keep top_k per S1."""
+    """Union the pass pairs, score each with 0.6 * name + 0.4 * address token_set_ratio, keep top_k per S1.
+
+    When the two names are written in different scripts (e.g. Devanagari vs Latin) their string similarity
+    is meaningless, so the address similarity alone ranks the pair; otherwise true matches with identical
+    addresses fall below Latin look-alikes and the top_k cap drops them (98.9% of India misses on mid).
+    """
     allp = pd.concat([p.assign(**{name: np.int8(1)}) for name, p in passes.items()], ignore_index=True)
     allp = allp.groupby(["s1_rid", "cand_rid"], as_index=False)[PASSES].max().fillna(0)
     allp[PASSES] = allp[PASSES].astype(np.int8)
@@ -187,7 +194,8 @@ def _score_and_cap(passes: dict, look: pd.DataFrame, top_k: int, step: int) -> p
         a, b = look.loc[part["s1_rid"]], look.loc[part["cand_rid"]]
         name = process.cpdist(a["name_norm"].tolist(), b["name_norm"].tolist(), scorer=fuzz.token_set_ratio, workers=-1)
         addr = process.cpdist(a["addr_norm"].tolist(), b["addr_norm"].tolist(), scorer=fuzz.token_set_ratio, workers=-1)
-        scores.append(0.6 * name + 0.4 * addr)
+        cross_script = a["script"].to_numpy() != b["script"].to_numpy()
+        scores.append(np.where(cross_script, addr, 0.6 * name + 0.4 * addr))
     allp["block_score"] = np.concatenate(scores) if scores else np.array([], dtype=float)
     allp = allp.sort_values(["s1_rid", "block_score"], ascending=[True, False])
     return allp.groupby("s1_rid").head(top_k).reset_index(drop=True)

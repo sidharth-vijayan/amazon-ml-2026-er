@@ -24,6 +24,7 @@ CLI: python -m ber.blocking --split dev
 """
 import argparse
 import os
+import time
 from itertools import combinations
 
 import numpy as np
@@ -125,13 +126,33 @@ def _join(s1_keys: pd.DataFrame, oth_keys: pd.DataFrame) -> pd.DataFrame:
 
 def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
     """Candidates for every S1 record. Runs one country label at a time to keep peak memory low
-    (records never match across country labels)."""
+    (records never match across country labels).
+
+    Stage 0 (optional, Harshvardhan's ber.pruner): with BER_PRUNER_TAG set, a tiny LightGBM on cheap
+    blocking signals keeps pairs in both the S1's top BER_PRUNER_K (10) and the candidate's top
+    BER_PRUNER_M (3). On the mid pack this cut 22.7 -> 7.0 candidates per S1 for 0.0008 recall.
+    """
+    pruner_tag = kw.pop("pruner_tag", None) or os.environ.get("BER_PRUNER_TAG", "")
     cols = ["rid", "src", "country", "name_norm", "name_core", "addr_norm", "addr_numbers"]
     norm = norm.assign(script=norm["script"].astype(str)) if "script" in norm else norm.assign(script="")
     cols.append("script")
     country = norm["country"].astype(str)
     parts = [_generate_country(norm.loc[country == c, cols], **kw) for c in sorted(country.unique())]
-    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["s1_rid", "cand_rid", *PASSES, "block_score"])
+    candidates = (pd.concat(parts, ignore_index=True) if parts else
+                  pd.DataFrame(columns=["s1_rid", "cand_rid", *PASSES, "block_score"]))
+    if pruner_tag:
+        import lightgbm as lgb
+
+        from .pruner import cheap_features, model_path, score_pruner, select_candidates
+        started = time.perf_counter()
+        booster = lgb.Booster(model_file=str(model_path(pruner_tag)))
+        scores = score_pruner(booster, cheap_features(candidates, norm))
+        before = len(candidates)
+        candidates = select_candidates(candidates, scores, int(os.environ.get("BER_PRUNER_K", "10")),
+                                       int(os.environ.get("BER_PRUNER_M", "3")))
+        seconds = time.perf_counter() - started
+        print(f"stage-0 prune: {before:,} -> {len(candidates):,} pairs in {seconds:.1f}s")
+    return candidates
 
 
 def _generate_country(df: pd.DataFrame, max_block: int = 200, max_df: int = 50, top_k: int = 25,

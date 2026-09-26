@@ -4,6 +4,7 @@ The public contract remains add_labels(feats, gt), train(df), and predict(model,
 feats). The optional ``norm`` argument supplies sibling name/address evidence.
 """
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,14 +48,16 @@ def _fit(df: pd.DataFrame, cols: list[str], fit_mask: np.ndarray,
 
 
 def _predict_booster(booster: lgb.Booster, feats: pd.DataFrame,
-                     chunk: int = PREDICT_CHUNK) -> np.ndarray:
+                     chunk: int = PREDICT_CHUNK,
+                     num_iteration: int | None = None) -> np.ndarray:
     """Predict a booster in bounded chunks without a second full feature copy."""
     result = np.empty(len(feats), np.float32)
     cols = booster.feature_name()
     for start in range(0, len(feats), chunk):
         end = min(start + chunk, len(feats))
         result[start:end] = booster.predict(feats.iloc[start:end][cols],
-                                             num_threads=0).astype(np.float32)
+                                             num_threads=0,
+                                             num_iteration=num_iteration).astype(np.float32)
     return result
 
 
@@ -234,14 +237,27 @@ def train(df: pd.DataFrame, rounds: int = 3000,
 
 
 def predict(booster: TwoStageModel | lgb.Booster, feats: pd.DataFrame,
-            norm: pd.DataFrame | None = None) -> pd.DataFrame:
-    """Predict calibrated pair probabilities with the two-stage model."""
+            norm: pd.DataFrame | None = None,
+            stage1_models: int | None = None,
+            stage1_iterations: int | None = None) -> pd.DataFrame:
+    """Predict calibrated pair probabilities; cap stage-one trees for test speed.
+
+    The default 500-tree cap was validated on the pruned dev candidates. Set
+    BER_STAGE1_ITERATIONS=0 to score every tree when time permits.
+    """
     if isinstance(booster, lgb.Booster):
         p = _predict_booster(booster, feats)
     else:
+        n_first = (stage1_models if stage1_models is not None else
+                   int(os.environ.get("BER_STAGE1_MODELS", len(booster.stage1))))
+        n_rounds = (stage1_iterations if stage1_iterations is not None else
+                    int(os.environ.get("BER_STAGE1_ITERATIONS", "500")))
+        if not 1 <= n_first <= len(booster.stage1) or n_rounds < 0:
+            raise ValueError("invalid stage-one inference model count or iteration limit")
         p = np.zeros(len(feats), np.float32)
-        for first in booster.stage1:
-            p += _predict_booster(first, feats) / len(booster.stage1)
+        for first in booster.stage1[:n_first]:
+            p += _predict_booster(first, feats,
+                                  num_iteration=n_rounds or None) / n_first
         context = context_features(feats, p, norm)
         cols = booster.stage2.feature_name()
         p2 = np.empty(len(feats), np.float32)

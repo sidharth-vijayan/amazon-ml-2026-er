@@ -98,6 +98,7 @@ def run_train(split: str, tag: str, redo: set, sample: float = 1.0) -> None:
     booster.save_model(str(config.MODELS / tag / "model.json"))
 
     scores = booster.validation_scores
+    scores.to_parquet(config.MODELS / tag / "val_scores.parquet", index=False)   # fold-0 probs for error analysis
     results = {r: report(decide.apply(scores, r), gt, val_s1, TEST_MIX) for r in RECIPES}
     for r, m in sorted(results.items(), key=lambda x: -x[1]["f05"]):
         print(f"{r:12s} f05={m['f05']:.5f} P={m['precision_micro']:.4f} R={m['recall_micro']:.4f} "

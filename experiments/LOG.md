@@ -12,3 +12,4 @@ Every experiment that changes a number gets a row. Every leaderboard submission 
 | 2026-09-26 00:58 | Sidharth | full_v1 | train (sample 0.4) | features v1, blocking v0; 37 min, peak 13.5 GB (norm 71s, blocking 633s/13.4GB 46.2M pairs, features 632s, train 702s) | 0.77015 (test mix 0.7623) | 0.7899 (recall 0.618, 20.9 cands/S1) | - | 1b93d81 |
 | 2026-09-26 01:54 | Sidharth | full_v1 predict | test | test predict, recipe ef; 55 min (features 1218s/15.2GB, predict+decide 1695s), validator PASS; not yet submitted | 0.77015 | 0.7899 | - | 1b93d81 |
 | 2026-09-26 10:23 | Sidharth | v2m | dev | features v2 + two-stage model (Harshvardhan), blocking v0 | 0.87559 (P 0.9973) | 0.8825 | - | c7a2d2d |
+| 2026-09-26 13:15 | Sidharth | sub-0926-1 (full_v1) | test | full_v1 model (features v1, blocking v0), recipe ef | 0.77015 (full train) | 0.7899 | 0.771 (rank 1782) | 1b93d81 |

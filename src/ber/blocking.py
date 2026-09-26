@@ -17,6 +17,8 @@ Additional address passes:
 CLI: python -m ber.blocking --split dev
 """
 import argparse
+import os
+import time
 from itertools import combinations
 
 import numpy as np
@@ -81,11 +83,29 @@ def _key_join(s1: pd.DataFrame, oth: pd.DataFrame, key: str, max_block: int) -> 
 
 def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
     """Candidates for every S1 record. Runs one country label at a time to keep peak memory low
-    (records never match across country labels)."""
+    (records never match across country labels). BER_PRUNER_TAG enables learned stage 0."""
+    pruner_tag = kw.pop("pruner_tag", None) or os.environ.get("BER_PRUNER_TAG", "")
     cols = ["rid", "src", "country", "name_norm", "name_core", "addr_norm", "addr_numbers"]
     country = norm["country"].astype(str)
     parts = [_generate_country(norm.loc[country == c, cols], **kw) for c in sorted(country.unique())]
-    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["s1_rid", "cand_rid", *PASSES, "block_score"])
+    candidates = (pd.concat(parts, ignore_index=True) if parts else
+                  pd.DataFrame(columns=["s1_rid", "cand_rid", *PASSES, "block_score"]))
+    if pruner_tag:
+        from .pruner import cheap_features, model_path, score_pruner, select_candidates
+        import lightgbm as lgb
+
+        started = time.perf_counter()
+        booster = lgb.Booster(model_file=str(model_path(pruner_tag)))
+        features = cheap_features(candidates, norm)
+        scores = score_pruner(booster, features)
+        before = len(candidates)
+        candidates = select_candidates(candidates, scores,
+                                       int(os.environ.get("BER_PRUNER_K", "10")),
+                                       int(os.environ.get("BER_PRUNER_M", "3")))
+        seconds = time.perf_counter() - started
+        print(f"stage-0 prune: {before:,} -> {len(candidates):,} pairs in {seconds:.1f}s, "
+              f"{seconds * 1_000_000 / max(before, 1):.2f}s/million")
+    return candidates
 
 
 def _generate_country(df: pd.DataFrame, max_block: int = 200, max_df: int = 50,

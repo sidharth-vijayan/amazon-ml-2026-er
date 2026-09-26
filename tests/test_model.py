@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 
-from ber.model import calibration_bins, context_features
+from ber.model import _predict_booster, calibration_bins, context_features
 from scripts.error_analysis import worst_errors
 
 
@@ -31,6 +31,30 @@ def test_calibration_bins():
     assert bins.loc[0, "n"] == 2
     assert bins.loc[0, "actual"] == 0.5
     assert bins.loc[19, "n"] == 1
+
+
+def test_prediction_tree_limit_reaches_lightgbm():
+    """The optional fast inference cap is passed to each prediction chunk."""
+    class RecordingBooster:
+        """Minimal predictor recording iteration limits."""
+
+        def __init__(self):
+            self.rounds = []
+
+        def feature_name(self):
+            """Return the single synthetic model input."""
+            return ["f_x"]
+
+        def predict(self, frame, num_threads, num_iteration):
+            """Record the tree limit and return aligned probabilities."""
+            self.rounds.append(num_iteration)
+            return np.full(len(frame), 0.75, np.float32)
+
+    booster = RecordingBooster()
+    out = _predict_booster(booster, pd.DataFrame({"f_x": [1, 2, 3]}),
+                           chunk=2, num_iteration=500)
+    assert out.tolist() == [0.75, 0.75, 0.75]
+    assert booster.rounds == [500, 500]
 
 
 def test_worst_errors_uses_raw_record_text():

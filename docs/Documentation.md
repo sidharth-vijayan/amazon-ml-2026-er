@@ -1,0 +1,216 @@
+# ML Challenge 2026: Business Entity Resolution Solution
+
+**Team Name:** git happens
+**Team Members:** Sidharth Vijayan, Shankhadeep Mandal, Harshvardhan Salunke, Shubham Singh
+**Submission Date:** 27 September 2026
+
+---
+
+## 1. Executive Summary
+
+We resolve each S2/S3 record to at most one S1 business with a four-stage pipeline: text normalisation that
+includes our own transliteration of the nine Indian scripts into a script-independent phonetic key;
+recall-first multi-pass blocking; a small learned pruner that cuts the candidate set to about 7 S1–candidate
+pairs per S1 entity; and a two-stage LightGBM matcher whose calibrated probabilities feed a per-entity
+expected-F0.5 decision. The biggest single gain came from treating blocking as the main problem. Measured on
+the full training density, blocking recall went from 0.62 (our first design) to {{BLOCK_RECALL}}, and
+validation macro F0.5 reached {{VAL_F05}}.
+
+---
+
+## 2. Methodology
+
+### 2.1 Problem Analysis
+
+Facts we measured on the 12.5M training records, and how each shaped the design:
+
+| Observation | Consequence for the design |
+|---|---|
+| Every S2/S3 record belongs to at most one S1 (0 exceptions in 7,638,365 true pairs) | One-to-one assignment in the decision step; blocking searches from the S2/S3 side ("which S1 is this, or none?") |
+| Matched records always share the country label (0 exceptions) | All blocking runs per country, which bounds memory |
+| 5.6% of S1 entities have no match; 3.5 matches per S1 on average | Singletons matter: a false match on one costs a full point for that entity |
+| Distractors are generated near-copies of real S1 records: house number shifted by 1–10, one name word changed, a different business at the same address | Precision needs number-aware features, and comparing a pair with the other candidates of the same S1 and of the same S2/S3 |
+| English names written in Indian scripts ("बेस्ट इंफोटेक लिमिटेड" = "Best Infotech Limited"): about 28% of India's blocking misses and about half of India's false matches in our first full run | We wrote a Unicode-block transliteration and phonetic key (section 3.1) |
+| Website/handle forms ("maisonlamicalesas.com", "#murrayunited"), rename notes ("Wexjax formerly Horizon Mountain Securities LP"), empty addresses | Name keys ignore spacing, legal words and web fragments; the phonetic key uses the former name |
+| Test has more S2/S3 records per S1 than train (5.8 vs 4.7) and a country (France) that is absent from train | Validation precision is optimistic; every feature is country-neutral; French knowledge lives only in normalisation dictionaries |
+
+The most expensive lesson was about **density**. Our first blocker was tuned on a 10% development pack. It kept
+0.77 of true pairs there but only 0.62 on the full training set, because at real density each S1 has about
+ten times more look-alike records competing for its candidate slots. From then on, every blocking change was
+accepted only on a one-third-density "mid pack" or on full train.
+
+### 2.2 Solution Strategy
+
+**Approach Type:** Blocking + learned pruning + two-stage gradient-boosted classifier + expected-F0.5 decision.
+
+**Core Innovation:** (1) A script-independent phonetic key for business names, built from a single table
+indexed by the character's position inside the ISCII-derived Unicode blocks, shared by all nine Indic scripts,
+so English and Indian-script spellings of the same name collide. (2) Recall-first blocking in which a trained
+pruner, not a hand-tuned similarity cap, decides which candidates survive. It runs inside the blocking loop,
+so each S1 can be offered up to 100 candidates without running out of memory.
+
+Pipeline: `normalize → blocking (9 passes, per country) → stage-0 pruner → pair features → two-stage LightGBM
+→ one-to-one + expected-F0.5 decision`.
+
+---
+
+## 3. Candidate Generation (Blocking)
+
+### 3.1 Normalisation used by blocking
+
+- Lower-casing, accent stripping (NFKD), punctuation to spaces, `&` → "and", canonical legal forms
+  (pvt/private, ltd/limited, llc, inc, sarl, sas, eurl, …), street abbreviations for English and French
+  (st/street, rd/road, ave/avenue, r/rue, imp/impasse, ch/chemin, …), address numbers with leading zeros
+  stripped, and "null"/"<NULL>" removed.
+- **Phonetic key (`name_phon`).**
+  - Indic characters are transliterated by their offset inside the block, with inherent vowels, virama,
+    nukta, anusvara and word-final schwa deletion handled for the scripts that do not write a final virama.
+  - Both the transliterated and the Latin text then go through the same spelling simplifications (ph→f, x→ks,
+    soft c/g, aspirates dropped, v/w/b merged) and are reduced to a consonant skeleton.
+  - Stop words, legal forms and website fragments are removed.
+  - Example: "Best Infotech Limited" and "बेस्ट इंफोटेक लिमिटेड" both become `bst anftk`. For rename notes, the
+    key is built from the former name.
+
+### 3.2 Passes
+
+All passes run within one country label and are combined by union.
+
+| Pass | Key / search | Catches |
+|---|---|---|
+| `p_core` | identical name core after sorting words | word-order shuffles |
+| `p_tok` | one of the S1 name's two rarest words | dropped or extra words |
+| `p_addr` | identical set of address numbers (≥4 digits) | trade names at the same address |
+| `p_compact` | name core with spaces removed | website forms |
+| `p_phon` | identical sorted phonetic key | Indian-script names, spelling variants |
+| `p_addr_word` | address number + one of the record's 4 rarest address words | reordered or partial addresses |
+| `p_addr_words` | pair of the record's rarest address words | missing or changed numbers, invented names |
+| `p_addr_tfidf` | character 3-gram TF-IDF of the address; each S2/S3 keeps its top 5 S1 | typos in addresses |
+| `p_name_tfidf` | character 3-gram TF-IDF of the phonetic key without spaces; top 5 per S2/S3 | typos, glued names, empty addresses |
+
+Key design choices:
+- **Frequency caps.** Keys shared by more than 200 S2/S3 records are ignored; they would add many useless pairs.
+- **Rarest words, not longest.** Address anchors use each record's *rarest* words, measured by document
+  frequency within the country. Using the longest words let region names ("Nouvelle-Aquitaine",
+  "Maharashtra") crowd out street names.
+- **Pruned TF-IDF.** Character patterns found in more than 1% of S1 addresses or names are ignored. This cut the
+  sparse top-k search (sparse_dot_topn) on the mid pack from about 30 minutes to about 100 seconds for one
+  country, while the union recall of all passes stayed about the same.
+
+### 3.3 Ranking, cap and learned pruning
+
+- **Cheap score.** Each pair in the union gets
+  `0.6 × max(token_set(name), ratio(phonetic)) + 0.4 × token_set(address)`. Pairs whose names are in
+  different scripts are ranked by address similarity (or the phonetic mix when better).
+- **Cap.** Each S1 keeps its top 100 pairs by this score.
+- **Stage-0 pruner.** A 15-leaf LightGBM on cheap signals scores those pairs inside the blocking loop. The
+  signals are the pass flags, block score, name ratio, token-set and partial ratios, phonetic ratio, and
+  address-number overlap (Jaccard, nesting, shared count).
+- **Selection.** A pair survives if it is among its S1's top 10 **and** its S2/S3 record's top 3.
+
+Our error analysis showed about 98% of the remaining v4 misses were cut by the old cheap-score cap of 25, not
+missed by the passes. Letting the pruner rank long lists was the single largest recall gain.
+
+**Blocking evolution (validation fold):**
+
+| Version | Density | Pair recall | Candidates / S1 |
+|---|---|---|---|
+| v0 (exact keys, top-50 per S1) | full train | 0.618 | 20.9 |
+| v3 (anchors + pruned address TF-IDF + pruner) | full train | 0.918 | 7.2 |
+| v4 (+ phonetic key, name TF-IDF, rarest-word anchors) | mid pack (1/3) | 0.951 | 7.5 |
+| v5 (+ cap 100 ranked by the in-loop pruner) | mid pack (1/3) | 0.968 | 7.4 |
+| v5 | full train | {{BLOCK_RECALL}} | {{CANDS_PER_S1}} |
+
+- **Candidate pairs generated (test):** {{TEST_PAIRS}}, i.e. {{TEST_CANDS_PER_S1}} per S1 entity, against
+  the 1.73M × 9.97M = 1.7 × 10¹³ possible pairs.
+- **How we ensured true matches were not lost:**
+  - Several independent passes each target a different noise type.
+  - Recall was measured per pass ("found only by this pass") and per failure category on full-density data.
+  - Pruning was accepted only when it lost less than 0.5% of true pairs.
+
+---
+
+## 4. Matching Model
+
+**Features used** (computed with rapidfuzz `cpdist`, chunked):
+- **Name:** ratio, token-set, token-sort, partial ratio, Jaro-Winkler and Levenshtein on the normalised name,
+  the name core, the compact name and the phonetic key; IDF-weighted word overlap; length ratio; word-count
+  difference; "names equal except the first token"; "one word differs by 1–2 edits"; legal-form agreement;
+  website form; script difference.
+- **Address:** token-set, token-sort and partial ratio on the normalised address; address-number sets (equal,
+  nested, Jaccard); empty-address flags; how many S2/S3 records share the address.
+- **Blocking context:** which passes proposed the pair, block score, its rank within the S1's candidates,
+  number of candidates, gap to the best candidate, S1 name popularity.
+- **Stage-2 context features:** the pair's stage-1 probability compared with the best and second-best
+  candidate of the same S1 and of the same S2/S3 record, and the strongest similarity to a sibling candidate.
+  Near-duplicate S2/S3 records of one business support each other.
+
+**Model type:**
+- **Stage 1:** four LightGBM models (127 leaves, learning rate 0.05, early stopping), each trained with one
+  of folds 1–4 held out, giving out-of-fold probabilities.
+- **Stage 2:** a LightGBM on stage-1 probabilities plus the context features.
+- **Calibration:** isotonic, fitted on the validation fold with cross-fitting.
+- **Folds:** assigned by a hash of the S1 id, so all candidates of an entity share a fold. Fold 0 is never
+  used for training.
+
+**Threshold selection method:** there is no global threshold.
+- Each S2/S3 record first keeps only its most probable S1 (one-to-one).
+- Then, for each S1, we choose how many of its top candidates to predict (0 to 16) by maximising expected
+  F0.5 under the calibrated probabilities (Monte Carlo over independent Bernoulli outcomes). Predicting
+  nothing is one of the options, which is how singletons are handled.
+- On validation this beat every fixed threshold we tried.
+
+---
+
+## 5. Results & Error Analysis
+
+- **F0.5 score (macro, validation fold 0 of full train):** {{VAL_F05}} (India {{VAL_IN}}, US {{VAL_US}});
+  micro precision {{VAL_P}}, micro recall {{VAL_R}}.
+- **Public leaderboard history:** 0.759 (v0) → 0.771 (v1) → 0.941 (v3 blocking + two-stage model) →
+  {{LB_FINAL}} (final).
+
+Where the remaining loss comes from, before v4 (counterfactuals on a 25% sample of the validation fold):
+recovering all blocking misses would add +0.029, removing all false positives +0.009, and recovering the
+matcher's misses +0.008. That is why the last two iterations went into blocking.
+
+- **Common false positives (wrong merges):**
+  - Generated near-copies: the same street with the house number shifted by a few units ("142" vs "143
+    Avenue du Truc"), often with one name word swapped.
+  - The same generic name in a different city ("Centre Hospitalier Bernard", Roubaix vs Tourcoing).
+  - In India, cross-script pairs where the transliterated name differs slightly and the address is a busy
+    commercial complex.
+- **Common false negatives (missed matches):**
+  - An empty address on one side together with a heavily abbreviated name.
+  - Invented trade names whose only link is a partial address.
+  - Indian-script names whose transliteration diverges from the English spelling (Tamil voicing, Bengali/Odia
+    "bh" for "v").
+
+---
+
+## 6. Conclusion
+
+Entity resolution at this scale is decided in candidate generation. Our matcher kept about 97.5% of the true
+pairs it was shown at 99.4% precision from early on, and almost every later gain came from getting more true
+pairs in front of it without growing the candidate set. We did that with script-independent name keys,
+rarity-aware address anchors and a learned pruner. The main lesson was methodological: measure blocking at the
+real data density before trusting any number.
+
+---
+
+## Appendix
+
+### A. Code Artefacts
+
+`code/business_entity_resolution/`:
+- `src/ber/io_utils.py`: loading, integer record ids, submission writing
+- `src/ber/normalize.py`, `src/ber/translit.py`: normalisation and the Indic transliteration / phonetic key
+- `src/ber/blocking.py`, `src/ber/pruner.py`: candidate generation and the stage-0 pruner
+- `src/ber/features.py`, `src/ber/model.py`: pair features and the two-stage LightGBM
+- `src/ber/decide.py`, `src/ber/evaluate.py`: decisions and the exact challenge metric
+- `src/ber/split.py`: folds and development packs
+- `src/ber/pipeline.py`: the runner, which caches each stage and logs time and memory per stage
+- `scripts/run_full.sh`: one command from raw data to both output files (see README.md)
+- `tests/`: unit tests, including a synthetic end-to-end run
+
+### B. Additional Results
+
+{{EXTRA_TABLES}}

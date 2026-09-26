@@ -10,10 +10,14 @@ v0 passes (all within the same country label):
     p_core   identical name_core after sorting its words (handles word-order shuffles)
     p_tok    shares one of the S1 name's two rarest words (df <= max_df on the S2/S3 side)
     p_addr   identical set of address numbers with at least 4 digits in total (catches trade names)
+Additional address passes:
+    p_addr_word  shared address number and long word (partial or reordered address)
+    p_addr_words shared pair of long address words (missing or changed number)
 
 CLI: python -m ber.blocking --split dev
 """
 import argparse
+from itertools import combinations
 
 import numpy as np
 import pandas as pd
@@ -22,7 +26,7 @@ from rapidfuzz import fuzz, process
 from . import config
 from .io_utils import load
 
-PASSES = ["p_core", "p_tok", "p_addr"]
+PASSES = ["p_core", "p_tok", "p_addr", "p_addr_word", "p_addr_words"]
 
 
 def _sorted_words(s: pd.Series) -> pd.Series:
@@ -34,6 +38,36 @@ def _tokens(df: pd.DataFrame) -> pd.DataFrame:
     t = df[["rid", "country", "name_core"]].assign(tok=df["name_core"].str.split()).explode("tok")
     t = t[t["tok"].notna() & (t["tok"].str.len() >= 3)]
     return t.drop_duplicates(["rid", "tok"])[["rid", "country", "tok"]]
+
+
+def _address_keys(df: pd.DataFrame, with_number: bool, step: int = 100_000) -> pd.DataFrame:
+    """Make bounded address anchors from long words, optionally paired with numbers."""
+    parts = []
+    for start in range(0, len(df), step):
+        part = df.iloc[start:start + step]
+        keys = []
+        for rid, nums, addr in zip(part["rid"], part["addr_numbers"], part["addr_norm"]):
+            words = sorted({w for w in addr.split() if len(w) >= 4 and w.isalpha()},
+                           key=lambda x: (-len(x), x))[:4]
+            anchors = ((num, word) for num in sorted(set(nums.split()),
+                       key=lambda x: (-len(x), x))[:2] for word in words) if with_number else combinations(words, 2)
+            keys.extend((int(rid), hash(anchor) & 0x7fff_ffff_ffff_ffff)
+                        for anchor in anchors)
+        if keys:
+            parts.append(pd.DataFrame(keys, columns=["rid", "key"]).drop_duplicates())
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["rid", "key"])
+
+
+def _address_join(s1: pd.DataFrame, oth: pd.DataFrame, with_number: bool,
+                  max_block: int) -> pd.DataFrame:
+    """Join one address-anchor pass while discarding over-common candidate keys."""
+    sa = _address_keys(s1, with_number)
+    oa = _address_keys(oth, with_number)
+    anchor_size = oa.groupby("key", sort=False).size()
+    oa = oa.loc[oa["key"].isin(anchor_size.index[anchor_size <= max_block])]
+    joined = sa.merge(oa, on="key", suffixes=("_s1", "_c"))
+    return joined[["rid_s1", "rid_c"]].set_axis(
+        ["s1_rid", "cand_rid"], axis=1).drop_duplicates()
 
 
 def _key_join(s1: pd.DataFrame, oth: pd.DataFrame, key: str, max_block: int) -> pd.DataFrame:
@@ -55,7 +89,7 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
 
 
 def _generate_country(df: pd.DataFrame, max_block: int = 200, max_df: int = 50,
-                      top_k: int = 50, step: int = 1_000_000) -> pd.DataFrame:
+                      top_k: int = 25, step: int = 1_000_000) -> pd.DataFrame:
     """Union of all passes for one country, scored with a cheap string similarity, capped at top_k per S1."""
     df = df.copy()
     df["country"] = df["country"].astype(str)
@@ -66,6 +100,9 @@ def _generate_country(df: pd.DataFrame, max_block: int = 200, max_df: int = 50,
 
     passes = {"p_core": _key_join(s1, oth, "k_core", max_block),
               "p_addr": _key_join(s1, oth, "k_addr", max_block)}
+
+    passes["p_addr_word"] = _address_join(s1, oth, True, max_block)
+    passes["p_addr_words"] = _address_join(s1, oth, False, max_block)
 
     ot = _tokens(oth)
     dfreq = ot.groupby(["country", "tok"]).size().rename("df")

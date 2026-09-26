@@ -19,3 +19,6 @@
 {"time": "2026-09-26 18:15", "cmd": "stage", "module": "ber.pipeline", "args": "train --split train --tag full_v2 --redo candidates --sample 0.6", "sec": 12498, "peak_gb": 12.76}
 {"time": "2026-09-26 19:25", "cmd": "predict", "tag": "full_v2", "split": "test", "commit": "c82a18c", "recipe": "o2o+ef", "stages": {"candidates": {"sec": 2948, "rss_gb": 4.08, "peak_gb": 14.17, "rows": 13350595}, "features": {"sec": 554, "rss_gb": 6.31, "peak_gb": 14.17, "rows": 13350595}, "predict+decide": {"sec": 526, "rss_gb": 7.06, "peak_gb": 14.17, "rows": 13350595}}, "n_matches": 5388953}
 {"time": "2026-09-26 19:25", "cmd": "stage", "module": "ber.pipeline", "args": "predict --split test --tag full_v2 --redo candidates", "sec": 4160, "peak_gb": 14.17}
+{"time": "2026-09-27 00:09", "cmd": "stage", "module": "ber.normalize", "args": "--split dev", "sec": 25, "peak_gb": 0.79}
+{"time": "2026-09-27 00:10", "cmd": "stage", "module": "ber.normalize", "args": "--split mid", "sec": 64, "peak_gb": 1.9}
+{"time": "2026-09-27 00:17", "cmd": "stage", "module": "ber.blocking", "args": "--split dev", "sec": 396, "peak_gb": 4.47}

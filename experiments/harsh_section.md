@@ -1,0 +1,7 @@
+Pair features describe names, addresses, and how each candidate was found. Name signals include normalized and compact forms, phonetic transliteration, token overlap weighted by rarity, edit similarity, and flags for small changes. Address signals compare words, postcodes, and number sets, including exact equality, containment, and the distance between differing house numbers. Missing fields remain explicit features, since a real match can have no address on one side.
+
+Blocking combines independent name and address passes, then a small LightGBM stage-0 pruner ranks pairs using cheap pass flags, name similarity, address-number overlap, and phonetic similarity. It keeps at most ten candidates per S1 and three S1s per S2/S3 record. On full-train v3 validation, the resulting set retained 0.918 of true pairs at about 7.2 candidates per S1.
+
+The matcher uses four out-of-fold LightGBM models to estimate initial pair probabilities. A second LightGBM sees those estimates alongside competition within each S1 and S2/S3 record and support from sibling candidates. Calibrated probabilities feed a decision rule that chooses how many matches to return for each S1.
+
+In a 66,305-S1 validation error pack, macro F0.5 was 0.9548. Of 24,213 missed true pairs, 18,900 (78%) were absent from the final candidate set. Empty addresses and divergent names at similar addresses dominated those losses; 5,313 scored true pairs were rejected later. The pack lacks pre-pruner pairs, so it cannot separate blocking-pass misses from pruning losses.

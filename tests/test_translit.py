@@ -23,3 +23,11 @@ def test_phonetic_drops_legal_words_and_website_parts():
     assert phonetic("Maison Lamicale SAS") == "msn lmkl"
     assert phonetic("maisonlamicalesas.com") == "msnlmkls"
     assert phonetic("Acme Pvt Ltd") == phonetic("Acme Private Limited") == phonetic("ACME")
+
+
+def test_rename_note_uses_former_name():
+    """'New formerly Old' keys on the former name (what S1 holds); a leading 'Formerly' is left alone."""
+    from ber.normalize import _former_name
+    assert _former_name("Wexjax formerly Horizon Mountain Securities LP") == "Horizon Mountain Securities LP"
+    assert _former_name("Onyxquo formerly known as Vaia Inc") == "Vaia Inc"
+    assert _former_name("Formerly Famous Pizza") == "Formerly Famous Pizza"

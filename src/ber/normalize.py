@@ -87,12 +87,21 @@ def norm_addr(raw: str) -> tuple:
 
 
 COLS = ["name_norm", "name_core", "legal_form", "addr_norm", "postcode", "addr_numbers", "script", "name_phon"]
+_FORMERLY = re.compile(r"\b(?:formerly(?:\s+known\s+as)?|f/k/a|fka)\b\s*:?\s*", re.IGNORECASE)
+
+
+def _former_name(raw: str) -> str:
+    """For rename notes ("Wexjax formerly Horizon Mountain Securities LP") return the former name, which is
+    what the clean S1 list holds; otherwise the name unchanged. Used for the phonetic key only."""
+    parts = _FORMERLY.split(raw, maxsplit=1)
+    return parts[1] if len(parts) == 2 and parts[0].strip() and parts[1].strip() else raw
+
 
 
 def _chunk_frame(args) -> pd.DataFrame:
     """Normalize one chunk in a worker and return it as a compact DataFrame (not Python tuples)."""
     names, addrs = args
-    rows = [(*norm_name(n), *norm_addr(a), script_of(n), phonetic(n)) for n, a in zip(names, addrs)]
+    rows = [(*norm_name(n), *norm_addr(a), script_of(n), phonetic(_former_name(n))) for n, a in zip(names, addrs)]
     return pd.DataFrame(rows, columns=COLS)
 
 

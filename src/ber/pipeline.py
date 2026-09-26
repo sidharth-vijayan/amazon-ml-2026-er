@@ -126,6 +126,7 @@ def run_predict(split: str, tag: str, recipe: str, redo: set) -> None:
     recipe = recipe or json.loads(recipe_path.read_text())["recipe"]
     t = time.time()
     scores = predict(booster, feats, norm=norm)
+    scores.to_parquet(config.MODELS / tag / f"{split}_scores.parquet", index=False)   # re-decide without re-scoring
     matches = decide.apply(scores, recipe)
     STAGE_LOG["predict+decide"] = {"sec": round(time.time() - t), "rss_gb": _rss_gb(), "peak_gb": _peak_gb(), "rows": len(scores)}
     out = config.OUTPUT / f"{split}_{tag}"

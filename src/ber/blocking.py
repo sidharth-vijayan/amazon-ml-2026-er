@@ -1,4 +1,4 @@
-"""Candidate generation (v0 baseline; owner: Shubham).
+"""Candidate generation (blocking v3; owners: Shubham, Harshvardhan, Sidharth).
 
 Contract: generate_candidates(norm) -> DataFrame with one row per (s1_rid, cand_rid) and columns
     s1_rid, cand_rid      int64
@@ -6,32 +6,40 @@ Contract: generate_candidates(norm) -> DataFrame with one row per (s1_rid, cand_
     block_score           float, higher = more likely; used to cap candidates per S1
 This table IS candidate_pairs.tsv: the model scores exactly these pairs, nothing else.
 
-v0 passes (all within the same country label):
-    p_core   identical name_core after sorting its words (handles word-order shuffles)
-    p_tok    shares one of the S1 name's two rarest words (df <= max_df on the S2/S3 side)
-    p_addr   identical set of address numbers with at least 4 digits in total (catches trade names)
-Additional address passes:
-    p_addr_word  shared address number and long word (partial or reordered address)
-    p_addr_words shared pair of long address words (missing or changed number)
-    p_name_num   shared name word + address number (common name words made rare by the number)
-S2/S3-side key tables are built once per country; S1 is processed in chunks to bound memory.
+Passes (all within the same country label; every key pass drops keys shared by > max_block S2/S3 records):
+    p_core       identical name_core after sorting its words (word-order shuffles)
+    p_tok        shares one of the S1 name's two rarest words (df <= max_df on the S2/S3 side)
+    p_addr       identical set of address numbers with at least 4 digits in total
+    p_compact    identical name_core with spaces removed (website / handle forms)
+    p_addr_word  shared address number + long address word (partial or reordered address)
+    p_addr_words shared pair of long address words (missing or changed number, invented trade names)
+    p_addr_tfidf reverse search: each S2/S3 address keeps its 3 nearest S1 addresses by character 3-gram
+                 TF-IDF cosine, ignoring patterns in > 1% of S1 addresses (they dominate the cost)
+Scaling: key passes are hash joins (linear); the TF-IDF search is one sparse top-k product per country.
+S2/S3-side tables are built once per country and S1 is processed in chunks, so memory stays bounded.
+The union is scored with a cheap string similarity and capped at top_k candidates per S1.
 
+Mid-pack (1/3 of train, real density) union recall before the cap, US: 0.972 (v0: 0.746).
 CLI: python -m ber.blocking --split dev
 """
 import argparse
+import os
 from itertools import combinations
 
 import numpy as np
 import pandas as pd
 from rapidfuzz import fuzz, process
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sparse_dot_topn import sp_matmul_topn
 
 from . import config
 from .io_utils import load
 
-PASSES = ["p_core", "p_tok", "p_addr", "p_addr_word", "p_addr_words", "p_name_num"]
+PASSES = ["p_core", "p_tok", "p_addr", "p_compact", "p_addr_word", "p_addr_words", "p_addr_tfidf"]
 
 
 def _sorted_words(s: pd.Series) -> pd.Series:
+    """Sort a name's words so word-order permutations share one key."""
     return s.map(lambda x: " ".join(sorted(x.split())))
 
 
@@ -43,30 +51,58 @@ def _tokens(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _anchor_keys(df: pd.DataFrame, mode: str, step: int = 100_000) -> pd.DataFrame:
-    """Hashed (rid, key) anchors that stay rare even when their parts are common words.
+    """Hashed (rid, key) address anchors that stay rare even when their parts are common words.
 
     mode "num_word":  one of the 2 longest address numbers x one of the 4 longest address words
     mode "word_pair": a pair of the 4 longest address words (address with a missing or changed number)
-    mode "name_num":  a name_core word (>= 3 chars) x one of the 2 longest address numbers
-                      (a common name word such as "services" becomes rare once tied to a house number)
     Keys are only compared within one process run, so Python's per-process string hash is fine here.
     """
     parts = []
     for start in range(0, len(df), step):
         part = df.iloc[start:start + step]
         keys = []
-        for rid, nums, addr, name in zip(part["rid"], part["addr_numbers"], part["addr_norm"], part["name_core"]):
-            top_nums = sorted(set(nums.split()), key=lambda x: (-len(x), x))[:2]
-            if mode == "name_num":
-                anchors = ((w, n) for w in {w for w in name.split() if len(w) >= 3} for n in top_nums)
+        for rid, nums, addr in zip(part["rid"], part["addr_numbers"], part["addr_norm"]):
+            words = sorted({w for w in addr.split() if len(w) >= 4 and w.isalpha()},
+                           key=lambda x: (-len(x), x))[:4]
+            if mode == "num_word":
+                top_nums = sorted(set(nums.split()), key=lambda x: (-len(x), x))[:2]
+                anchors = ((n, w) for n in top_nums for w in words)
             else:
-                words = sorted({w for w in addr.split() if len(w) >= 4 and w.isalpha()},
-                               key=lambda x: (-len(x), x))[:4]
-                anchors = ((n, w) for n in top_nums for w in words) if mode == "num_word" else combinations(words, 2)
+                anchors = combinations(words, 2)
             keys.extend((int(rid), hash(a) & 0x7fff_ffff_ffff_ffff) for a in anchors)
         if keys:
             parts.append(pd.DataFrame(keys, columns=["rid", "key"]).drop_duplicates())
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame({"rid": [], "key": []}, dtype=np.int64)
+
+
+def _addr_tfidf_pairs(s1: pd.DataFrame, oth: pd.DataFrame, max_df: float = 0.01, top_k: int = 3,
+                      query_chunk: int = 1_000_000) -> pd.DataFrame:
+    """Reverse search: each S2/S3 address keeps its top_k S1 addresses by character 3-gram TF-IDF cosine.
+
+    Patterns found in more than max_df of S1 addresses (" st", "rd ", state names) are ignored: they carry
+    little signal and dominate the sparse product's cost (on the mid pack, max_df 0.01 cut the US search
+    from ~30 min to ~100 s while the union recall of all passes stayed at 0.97).
+    """
+    empty = pd.DataFrame({"s1_rid": [], "cand_rid": []}, dtype=np.int64)
+    text = lambda d: (d["addr_norm"].str.strip() + " " + d["addr_numbers"].str.strip()).str.strip()
+    ts, to = text(s1), text(oth)
+    ks, ko = (ts != "").to_numpy(), (to != "").to_numpy()
+    if not ks.any() or not ko.any():
+        return empty
+    try:
+        vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 3), min_df=2, max_df=max_df,
+                              dtype=np.float32).fit(ts[ks])
+    except ValueError:                      # tiny corpus: no pattern survives min_df / max_df
+        return empty
+    base_t = vec.transform(ts[ks]).T.tocsr()
+    s1_rids, oth_rids, to = s1["rid"].to_numpy()[ks], oth["rid"].to_numpy()[ko], to[ko]
+    out = []
+    for q0 in range(0, len(to), query_chunk):
+        prod = sp_matmul_topn(vec.transform(to.iloc[q0:q0 + query_chunk]), base_t, top_n=top_k,
+                              threshold=0.0, n_threads=os.cpu_count() or 1).tocsr()
+        qi = np.repeat(np.arange(prod.shape[0]), np.diff(prod.indptr))
+        out.append(pd.DataFrame({"s1_rid": s1_rids[prod.indices], "cand_rid": oth_rids[q0:q0 + query_chunk][qi]}))
+    return pd.concat(out, ignore_index=True)
 
 
 def _col_keys(df: pd.DataFrame, col: str) -> pd.DataFrame:
@@ -96,30 +132,34 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["s1_rid", "cand_rid", *PASSES, "block_score"])
 
 
-def _generate_country(df: pd.DataFrame, max_block: int = 200, max_df: int = 50,
-                      top_k: int = 25, step: int = 1_000_000, s1_chunk: int = 200_000) -> pd.DataFrame:
+def _generate_country(df: pd.DataFrame, max_block: int = 200, max_df: int = 50, top_k: int = 25,
+                      step: int = 1_000_000, s1_chunk: int = 50_000, tfidf_max_df: float = 0.01,
+                      tfidf_top_k: int = 3) -> pd.DataFrame:
     """Union of all passes for one country, scored with a cheap string similarity, capped at top_k per S1.
 
-    The S2/S3-side key tables are built once; S1 records are then processed s1_chunk at a time
-    (join, score, cap), so peak memory is one chunk's uncapped pairs rather than the whole country's.
+    The S2/S3-side key tables and the TF-IDF search run once; S1 records are then processed s1_chunk at a
+    time (join, score, cap), so peak memory is one chunk's uncapped pairs rather than the whole country's.
     """
     df = df.copy()
     df["country"] = df["country"].astype(str)
     df["k_core"] = np.where(df["name_core"] != "", df["country"] + "|" + _sorted_words(df["name_core"]), "")
+    compact = df["name_core"].str.replace(r"\s+", "", regex=True)
+    df["k_compact"] = np.where(compact.str.len() >= 4, df["country"] + "|" + compact, "")
     ndig = df["addr_numbers"].str.replace(" ", "", regex=False).str.len()
     df["k_addr"] = np.where(ndig >= 4, df["country"] + "|" + df["addr_numbers"], "")
     s1, oth = df[df["src"] == 1], df[df["src"] > 1]
 
     key_fns = {"p_core": lambda d: _col_keys(d, "k_core"),
                "p_addr": lambda d: _col_keys(d, "k_addr"),
+               "p_compact": lambda d: _col_keys(d, "k_compact"),
                "p_addr_word": lambda d: _anchor_keys(d, "num_word"),
-               "p_addr_words": lambda d: _anchor_keys(d, "word_pair"),
-               "p_name_num": lambda d: _anchor_keys(d, "name_num")}
+               "p_addr_words": lambda d: _anchor_keys(d, "word_pair")}
     oth_keys = {p: _rare(fn(oth), max_block) for p, fn in key_fns.items()}
     ot = _tokens(oth)
     dfreq = ot.groupby(["country", "tok"]).size().rename("df")
     ot = ot.join(dfreq, on=["country", "tok"])
     ot = ot[ot["df"] <= max_df]
+    tfidf = _addr_tfidf_pairs(s1, oth, tfidf_max_df, tfidf_top_k)
     look = df.set_index("rid")[["name_norm", "addr_norm"]]     # only what scoring needs
 
     out = []
@@ -128,7 +168,9 @@ def _generate_country(df: pd.DataFrame, max_block: int = 200, max_df: int = 50,
         passes = {p: _join(fn(chunk), oth_keys[p]) for p, fn in key_fns.items()}
         st = _tokens(chunk).join(dfreq, on=["country", "tok"])
         st = st[st["df"].notna()].sort_values(["rid", "df"]).groupby("rid").head(2)
-        passes["p_tok"] = st.merge(ot, on=["country", "tok"], suffixes=("_s1", "_c"))[["rid_s1", "rid_c"]]             .set_axis(["s1_rid", "cand_rid"], axis=1)
+        passes["p_tok"] = (st.merge(ot, on=["country", "tok"], suffixes=("_s1", "_c"))[["rid_s1", "rid_c"]]
+                           .set_axis(["s1_rid", "cand_rid"], axis=1))
+        passes["p_addr_tfidf"] = tfidf[tfidf["s1_rid"].isin(chunk["rid"])]
         out.append(_score_and_cap(passes, look, top_k, step))
         del passes, st
     return pd.concat(out, ignore_index=True) if out else pd.DataFrame(columns=["s1_rid", "cand_rid", *PASSES, "block_score"])

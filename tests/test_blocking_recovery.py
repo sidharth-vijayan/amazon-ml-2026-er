@@ -35,18 +35,17 @@ def test_address_words_rescue_missing_number_and_changed_name():
     assert found.iloc[0]["p_addr_words"] == 1
 
 
-def test_name_word_plus_number_links_common_name_word():
-    """A shared common name word tied to the same house number links a noisy renamed record."""
+def test_compact_name_links_website_form():
+    """A website-style name without spaces matches the spaced S1 name through p_compact."""
     norm = pd.DataFrame({
         "rid": [10_000_000_001, 20_000_000_001], "src": [1, 2],
         "country": ["Example", "Example"],
-        "name_norm": ["murray auto services", "services center"],
-        "name_core": ["murray auto services", "services center"],
-        "addr_norm": ["724 nibley view court", "724 millcreek"],
-        "addr_numbers": ["724", "724"],
+        "name_norm": ["best infotech", "bestinfotech"],
+        "name_core": ["best infotech", "bestinfotech"],
+        "addr_norm": ["", ""], "addr_numbers": ["", ""],
     })
     found = generate_candidates(norm)
-    assert len(found) == 1 and found.iloc[0]["p_name_num"] == 1
+    assert len(found) == 1 and found.iloc[0]["p_compact"] == 1
 
 
 def test_s1_chunking_gives_same_candidates():

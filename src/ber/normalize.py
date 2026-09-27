@@ -39,13 +39,6 @@ LEGAL = {
     "plc": "plc", "pc": "pc", "lp": "lp", "public": "public",
     "sarl": "sarl", "sas": "sas", "sasu": "sasu", "eurl": "eurl", "sa": "sa", "snc": "snc", "sci": "sci",
     "cie": "cie",
-    "ets": "ets",
-    "etablissements": "ets",
-    "compagnie": "cie",
-    "societe": "ste",
-    "ste": "ste",
-    "groupe": "grp",
-    "grp": "grp",
 }
 STOP = {"and", "the", "of", "et"}
 ADDR_ABBR = {
@@ -57,8 +50,6 @@ ADDR_ABBR = {
     # French street types (France is only in test): full word and common abbreviation -> one token
     "rue": "r", "impasse": "imp", "chemin": "ch", "che": "ch", "route": "rte", "allee": "all",
     "quai": "qu", "cours": "crs", "faubourg": "fg", "square": "sq", "residence": "res", "batiment": "bat",
-    "bis": "",
-    "ter": "",
 }
 
 
@@ -90,7 +81,6 @@ def norm_addr(raw: str) -> tuple:
     toks = [t for t in clean(raw.replace("<NULL>", " ")).split() if t not in _NULLS]
     # isdecimal (not isdigit): int() accepts any decimal digit, including Devanagari, but not "²"
     toks = [str(int(t)) if t.isdecimal() else ADDR_ABBR.get(t, t) for t in toks]
-    toks = [t for t in toks if t]                       # words mapped to "" (e.g. "bis") are dropped
     nums = sorted({t for t in toks if t.isdecimal()}, key=lambda x: (len(x), x))
     post = next((t for t in toks if t.isdecimal() and len(t) == 6), "")
     return " ".join(toks), post, " ".join(nums)

@@ -240,7 +240,7 @@ real data density before trusting any number.
 
 ### B. Additional Results
 
-**B.1 Decision rules** (runA model, validation fold 0, 443k S1 entities):
+**B.1 Decision rules** (runA model, validation fold 0, 442k S1 entities):
 
 | Decision | F0.5 | Micro precision | Micro recall | Singletons |
 |---|---|---|---|---|
@@ -271,5 +271,6 @@ real data density before trusting any number.
 leaderboard 0.9611. We submitted the same run with every French S1 left empty (score 0.830). With 15.0% French
 S1 entities, of which about 5.5% are true singletons, this puts France at about 0.93 and India + US at about
 0.966. A second probe changed only the French normalisation (French legal words, "bis"/"ter" house numbers)
-and scored 0.960, so it was reverted. Removing 19% of each S1's true records on validation, to mimic test
-records whose S1 is absent, cost only 0.0014, so missing S1s explain little of the gap.
+and scored 0.960, so it was reverted. Removing 19% of the validation S1 entities, so that their true records
+stay behind as unmatched look-alikes (test has more S2/S3 records per S1 than train), cost only 0.0014, so
+records without an S1 explain little of the gap.

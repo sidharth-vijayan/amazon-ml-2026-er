@@ -25,7 +25,9 @@ bash scripts/run_final.sh v6s2
 About 12 hours on the machine above (blocking dominates). Steps: build the stage-0 pruner on a 33% slice
 of train; train the stage-1 models on the first candidate set (per-S1 cap 100); re-block train and test
 with the wider final settings (cap 250, 25 pairs kept per S1 before the top-10 per S1 / top-3 per record cut);
-refit stage 2 on the final train pairs; predict test. Stage 1 also acts as the last candidate filter
+add the empty-address exact-name twins of same-source candidates; refit stage 2 with the sibling-evidence
+context on the final train pairs; predict test (the same run also writes `output/test_v6s2_blend`, the average
+of the refit stage 2 and the original one). Stage 1 also acts as the last candidate filter
 (pairs with probability below 0.01 are dropped), so `candidate_pairs.tsv` lists exactly the pairs stage 2
 scored. Outputs: `output/test_v6s2/matching_results.tsv` and `candidate_pairs.tsv`, checked with the official
 `utils/validate_submission.py`. `bash scripts/run_final.sh v6` gives the variant without the stage-2 refit.

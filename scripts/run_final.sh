@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Reproduces the final submission end to end (Linux, or Git Bash on Windows), from the repo root or anywhere:
 #   bash scripts/run_final.sh [v6s2|v6]
-#     v6s2 (default): stage-1 models from runA, stage 2 refit on the v6 candidate pairs with sibling evidence
+#     v6s2 (default): stage-1 models from runA, stage 2 refit on the v6 candidate pairs with sibling evidence;
+#                     also writes output/test_v6s2_blend (v6s2 and runA stage 2 averaged)
 #     v6:             the runA model as trained (stage 1 and stage 2), scored on the v6 candidate pairs
 # About 12 hours on a 20-core / 24 GB laptop (blocking dominates). Needs the starter kit at data/raw/student_resource/.
 # Outputs: output/test_<v6s2|v6>/matching_results.tsv and candidate_pairs.tsv, checked by the official validator.
@@ -36,16 +37,27 @@ BER_BLOCK_KW='{"top_k": 100, "tfidf_top_k": 5, "name_tfidf_top_k": 5}' BER_PRUNE
 
 export BER_BLOCK_KW='{"top_k": 250, "tfidf_top_k": 5, "name_tfidf_top_k": 5}' BER_PRUNER_INLINE_KEEP=25
 step "3/4 v6 train candidates (cap 250, keep 25) and the final model"
-# v6s2's stage 2 also uses the sibling-evidence context (model.sibling_evidence); set for train and predict
-[ "$FINAL" = v6s2 ] && export BER_CTX_V2=1
 if [ "$FINAL" = v6s2 ]; then
-  BER_STAGE1_FROM=runA $T ber.pipeline train --split train --tag v6s2 --redo norm --sample 1.0 > "$L.train.log" 2>&1
+  # stage 2 refit with sibling evidence (model.sibling_evidence); the empty-address exact-name twins of
+  # same-source candidates are added after blocking (blocking.two_hop_names)
+  export BER_CTX_V2=1
+  $T ber.normalize --split train > "$L.train_norm.log" 2>&1
+  $T ber.blocking --split train > "$L.train_block.log" 2>&1
+  $T ber.blocking --split train --two-hop-names > "$L.train_twohop.log" 2>&1
+  BER_STAGE1_FROM=runA $T ber.pipeline train --split train --tag v6s2 --redo features --sample 1.0 > "$L.train.log" 2>&1
 else
   mkdir -p data/models/v6 && cp data/models/runA/*.json data/models/runA/stage*.txt data/models/v6/
 fi
 
 step "4/4 v6 test candidates, predict with the stage-1 candidate trim (p >= 0.01), validate"
-BER_CAND_TRIM=0.01 $T ber.pipeline predict --split test --tag "$FINAL" --redo norm > "$L.predict.log" 2>&1
+$T ber.normalize --split test > "$L.test_norm.log" 2>&1
+$T ber.blocking --split test > "$L.test_block.log" 2>&1
+if [ "$FINAL" = v6s2 ]; then
+  $T ber.blocking --split test --two-hop-names > "$L.test_twohop.log" 2>&1
+  # also scores runA's stage 2 on the same pairs and writes output/test_v6s2_blend (mean of the two logits)
+  export BER_ALSO_STAGE2=runA
+fi
+BER_CAND_TRIM=0.01 $T ber.pipeline predict --split test --tag "$FINAL" --redo features > "$L.predict.log" 2>&1
 step "done"
 grep -hE "blocking \(val\)|^best|reused model|\[timed\]" "$L.runA.log" "$L.train.log" 2>/dev/null | tee -a "$L.status"
-grep -hE "candidate trim|recipe|validator: |\[timed\]" "$L.predict.log" | tee -a "$L.status"
+grep -hE "two-hop|candidate trim|recipe|validator: |\[timed\]" "$L.predict.log" "$L".*twohop.log | tee -a "$L.status"

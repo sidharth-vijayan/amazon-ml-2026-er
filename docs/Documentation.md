@@ -10,8 +10,9 @@
 
 We resolve each S2/S3 record to at most one S1 business with a four-stage pipeline: text normalisation that
 includes our own transliteration of the nine Indian scripts into a script-independent phonetic key;
-recall-first multi-pass blocking; a small learned pruner that cuts the candidate set to about 7 S1–candidate
-pairs per S1 entity; and a two-stage LightGBM matcher whose calibrated probabilities feed a per-entity
+recall-first multi-pass blocking; a small learned pruner that cuts the candidate set to at most 10 pairs per S1
+entity, after which the first matching model removes the hopeless pairs (about {{TEST_CANDS_PER_S1}} candidates
+per S1 remain); and a two-stage LightGBM matcher whose calibrated probabilities feed a per-entity
 expected-F0.5 decision. The biggest single gain came from treating blocking as the main problem. Measured on
 the full training density, blocking recall went from 0.62 (our first design) to {{BLOCK_RECALL}}, and
 validation macro F0.5 reached {{VAL_F05}}.
@@ -101,11 +102,16 @@ Key design choices:
 - **Cheap score.** Each pair in the union gets
   `0.6 × max(token_set(name), ratio(phonetic)) + 0.4 × token_set(address)`. Pairs whose names are in
   different scripts are ranked by address similarity (or the phonetic mix when better).
-- **Cap.** Each S1 keeps its top 100 pairs by this score.
+- **Cap.** Each S1 keeps its top 250 pairs by this score (100 in v5).
 - **Stage-0 pruner.** A 15-leaf LightGBM on cheap signals scores those pairs inside the blocking loop. The
   signals are the pass flags, block score, name ratio, token-set and partial ratios, phonetic ratio, and
   address-number overlap (Jaccard, nesting, shared count).
-- **Selection.** A pair survives if it is among its S1's top 10 **and** its S2/S3 record's top 3.
+- **Selection.** The pruner keeps each S1's best 25 pairs inside the loop; a pair then survives if it is among
+  its S1's top 10 **and** its S2/S3 record's top 3.
+- **Final filter.** The stage-1 matching models (section 4) score the survivors and pairs below probability
+  0.01 are dropped before stage 2. On validation this cut 7.9 → 3.8 candidates per S1 with identical F0.5
+  (pair recall 0.9542 → 0.9538): the decision step never selects such pairs. `candidate_pairs.tsv` lists
+  exactly the pairs that stage 2 scored.
 
 Our error analysis showed about 98% of the remaining v4 misses were cut by the old cheap-score cap of 25, not
 missed by the passes. Letting the pruner rank long lists was the single largest recall gain.
@@ -118,7 +124,9 @@ missed by the passes. Letting the pruner rank long lists was the single largest 
 | v3 (anchors + pruned address TF-IDF + pruner) | full train | 0.918 | 7.2 |
 | v4 (+ phonetic key, name TF-IDF, rarest-word anchors) | mid pack (1/3) | 0.951 | 7.5 |
 | v5 (+ cap 100 ranked by the in-loop pruner) | mid pack (1/3) | 0.968 | 7.4 |
-| v5 | full train | {{BLOCK_RECALL}} | {{CANDS_PER_S1}} |
+| v5 | full train | 0.954 | 7.9 |
+| v6 (cap 250, pruner keeps 25 per S1) | full train | 0.959 | 7.5 |
+| v6 + stage-1 filter (p ≥ 0.01) | full train | {{BLOCK_RECALL}} | {{CANDS_PER_S1}} |
 
 - **Candidate pairs generated (test):** {{TEST_PAIRS}}, i.e. {{TEST_CANDS_PER_S1}} per S1 entity, against
   the 1.73M × 9.97M = 1.7 × 10¹³ possible pairs.
@@ -145,19 +153,22 @@ missed by the passes. Letting the pruner rank long lists was the single largest 
   Near-duplicate S2/S3 records of one business support each other.
 
 **Model type:**
-- **Stage 1:** four LightGBM models (127 leaves, learning rate 0.05, early stopping), each trained with one
-  of folds 1–4 held out, giving out-of-fold probabilities.
-- **Stage 2:** a LightGBM on stage-1 probabilities plus the context features.
+- **Stage 1:** four LightGBM models (127 leaves, learning rate 0.08, early stopping), each trained with one
+  of folds 1–4 held out, giving out-of-fold probabilities. They were trained on the v5 candidate set; the
+  final v6 candidates have the same shape (at most 10 per S1 and 3 per record), so no refit was needed.
+- **Stage 2:** a LightGBM on the pair features, the stage-1 probabilities and the context features, refit on
+  the v6 candidate pairs.
 - **Calibration:** isotonic, fitted on the validation fold with cross-fitting.
 - **Folds:** assigned by a hash of the S1 id, so all candidates of an entity share a fold. Fold 0 is never
   used for training.
 
 **Threshold selection method:** there is no global threshold.
-- Each S2/S3 record first keeps only its most probable S1 (one-to-one).
-- Then, for each S1, we choose how many of its top candidates to predict (0 to 16) by maximising expected
-  F0.5 under the calibrated probabilities (Monte Carlo over independent Bernoulli outcomes). Predicting
-  nothing is one of the options, which is how singletons are handled.
-- On validation this beat every fixed threshold we tried.
+- For each S1, we choose how many of its top candidates to predict (0 to 16) by maximising expected F0.5
+  under the calibrated probabilities (Monte Carlo over independent Bernoulli outcomes). Predicting nothing is
+  one of the options, which is how singletons are handled.
+- On validation this beat every fixed threshold we tried (0.974 against 0.968 for the best threshold).
+  Adding a one-to-one step first (each S2/S3 record keeps only its most probable S1) scored the same, because
+  the context features already carry that competition.
 
 ---
 
@@ -208,7 +219,7 @@ real data density before trusting any number.
 - `src/ber/decide.py`, `src/ber/evaluate.py`: decisions and the exact challenge metric
 - `src/ber/split.py`: folds and development packs
 - `src/ber/pipeline.py`: the runner, which caches each stage and logs time and memory per stage
-- `scripts/run_full.sh`: one command from raw data to both output files (see README.md)
+- `scripts/run_final.sh`: one command from raw data to both submitted files (see README.md)
 - `tests/`: unit tests, including a synthetic end-to-end run
 
 ### B. Additional Results

@@ -119,3 +119,31 @@ def test_inline_pruning_matches_post_hoc_selection(monkeypatch):
     monkeypatch.setenv("BER_PRUNER_INLINE_KEEP", "1000")
     inline = blocking.generate_candidates(norm, s1_chunk=9)[key].sort_values(key).reset_index(drop=True)
     pd.testing.assert_frame_equal(post, inline)
+
+
+def test_two_hop_names_adds_empty_address_twin_of_a_same_source_candidate():
+    """An empty-address S2 record with the exact name of an S2 candidate joins that S1; other sources,
+    records with an address and existing pairs are left alone."""
+    import numpy as np
+    import pandas as pd
+
+    from ber.blocking import PASSES, two_hop_names
+
+    s1, anchor, twin, other_src, with_addr = 10_000_000_001, 20_000_000_001, 20_000_000_002, 30_000_000_003, 20_000_000_004
+    norm = pd.DataFrame({
+        "rid": [s1, anchor, twin, other_src, with_addr],
+        "src": [1, 2, 2, 3, 2],
+        "country": ["US"] * 5,
+        "name_norm": ["eidson insight llc", "eidson insight l l c", "eidson insight l l c", "eidson insight l l c",
+                      "eidson insight l l c"],
+        "name_phon": ["adsn ansjt", "adsn ansjt", "adsn ansjt", "adsn ansjt", "adsn ansjt"],
+        "addr_norm": ["2346 wesley landing rd", "2346 wesley landing rd", "", "", "9 other rd"],
+        "script": ["latin"] * 5,
+    })
+    cands = pd.DataFrame({"s1_rid": [s1], "cand_rid": [anchor], **{p: [np.int8(1)] for p in PASSES},
+                          "block_score": np.array([95.0], np.float32)})
+    out = two_hop_names(cands, norm)
+    added = out[out["p_two_hop_name"] == 1]
+    assert added["cand_rid"].tolist() == [twin]
+    assert added[PASSES].sum().sum() == 0 and 0 < added["block_score"].iloc[0] <= 60.01
+    assert len(two_hop_names(out, norm)) == len(out)          # idempotent: nothing new the second time

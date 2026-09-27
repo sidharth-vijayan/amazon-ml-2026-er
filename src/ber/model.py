@@ -335,6 +335,7 @@ def predict(booster: TwoStageModel | lgb.Booster, feats: pd.DataFrame,
     pair recall 0.9542 -> 0.9538: the removed pairs are never selected by the decision step.
     """
     trim = cand_trim if cand_trim is not None else float(os.environ.get("BER_CAND_TRIM", "0"))
+    p_also = None
     if isinstance(booster, lgb.Booster):
         p = _predict_booster(booster, feats)
     else:
@@ -353,14 +354,27 @@ def predict(booster: TwoStageModel | lgb.Booster, feats: pd.DataFrame,
             print(f"candidate trim at stage-1 p >= {trim:g}: {len(p):,} -> {keep.sum():,} pairs")
             feats, p = feats[keep].reset_index(drop=True), p[keep]
         context = context_features(feats, p, norm)
+        # BER_ALSO_STAGE2=<tag>: that model's stage 2 + calibration also scores these pairs and context
+        # (same stage-1 models required), saved as prob_also for blending without a second full predict
+        also_tag = os.environ.get("BER_ALSO_STAGE2", "")
+        also = load_model(str(config.MODELS / also_tag / "model.json")) if also_tag else None
         cols = booster.stage2.feature_name()
         p2 = np.empty(len(feats), np.float32)
+        p_also = np.empty(len(feats), np.float32) if also is not None else None
         for start in range(0, len(feats), PREDICT_CHUNK):
             end = min(start + PREDICT_CHUNK, len(feats))
             chunk = pd.concat([feats.iloc[start:end].reset_index(drop=True),
                                context.iloc[start:end].reset_index(drop=True)], axis=1)
             p2[start:end] = booster.stage2.predict(chunk[cols], num_threads=0).astype(np.float32)
+            if also is not None:
+                p_also[start:end] = also.stage2.predict(chunk[also.stage2.feature_name()],
+                                                        num_threads=0).astype(np.float32)
         p = _calibrate(p2, booster.iso_x, booster.iso_y)
-    return pd.DataFrame({"s1_rid": feats["s1_rid"].to_numpy(np.int64),
-                         "cand_rid": feats["cand_rid"].to_numpy(np.int64),
-                         "prob": p.astype(np.float32)})
+        if also is not None:
+            p_also = _calibrate(p_also, also.iso_x, also.iso_y)
+    out = pd.DataFrame({"s1_rid": feats["s1_rid"].to_numpy(np.int64),
+                        "cand_rid": feats["cand_rid"].to_numpy(np.int64),
+                        "prob": p.astype(np.float32)})
+    if not isinstance(booster, lgb.Booster) and p_also is not None:
+        out["prob_also"] = p_also.astype(np.float32)
+    return out

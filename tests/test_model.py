@@ -144,3 +144,32 @@ def test_sibling_evidence_uses_confident_same_source_copies():
     assert ev.loc[0, "f_ctx2_n_same"] == 1 and ev.loc[0, "f_ctx2_n_any"] == 2
     assert ev.loc[3, "f_ctx2_nums_any"] == 0 and ev.loc[3, "f_ctx2_addr_same"] < 50
     assert ev.loc[1, "f_ctx2_n_same"] == 0 and ev.loc[1, "f_ctx2_n_any"] == 1   # itself is not its own sibling
+
+
+def test_blend_scores_averages_logits_on_matching_pairs():
+    """Blending aligns pairs by id (any row order) and averages in logit space."""
+    import pytest
+    from ber.pipeline import blend_scores
+    a = pd.DataFrame({"s1_rid": [1, 1], "cand_rid": [2, 3], "prob": [0.9, 0.2]})
+    b = pd.DataFrame({"s1_rid": [1, 1], "cand_rid": [3, 2], "prob": [0.2, 0.5]})
+    out = blend_scores([a, b])
+    assert out["cand_rid"].tolist() == [2, 3]
+    assert abs(out["prob"].iloc[0] - 0.75) < 1e-3 and abs(out["prob"].iloc[1] - 0.2) < 1e-3
+    with pytest.raises(ValueError):
+        blend_scores([a, b.iloc[:1]])
+
+
+def test_also_stage2_scores_the_same_pairs(monkeypatch, tmp_path):
+    """BER_ALSO_STAGE2 adds a second model's stage-2 probability for exactly the scored pairs."""
+    from ber import config
+    rng = np.random.default_rng(3)
+    s1 = np.repeat(10_000_000_000 + np.arange(1500), 3)
+    label = np.tile([1, 0, 0], 1500).astype(np.int8)
+    df = pd.DataFrame({"s1_rid": s1, "cand_rid": 20_000_000_000 + np.arange(len(s1)),
+                       "f_x": label + rng.normal(0, 0.3, len(s1)), "label": label})
+    monkeypatch.setattr(config, "MODELS", tmp_path)
+    m = train(df, rounds=20)
+    m.save_model(str(tmp_path / "other" / "model.json"))
+    monkeypatch.setenv("BER_ALSO_STAGE2", "other")
+    out = predict(m, df.drop(columns="label"), cand_trim=0.2)
+    assert "prob_also" in out and np.allclose(out["prob_also"], out["prob"], atol=1e-5)

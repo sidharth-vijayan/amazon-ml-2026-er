@@ -42,8 +42,8 @@ else
   mkdir -p data/models/v6 && cp data/models/runA/*.json data/models/runA/stage*.txt data/models/v6/
 fi
 
-step "4/4 v6 test candidates, predict with the stage-1 candidate trim (p >= 0.001), validate"
-BER_CAND_TRIM=0.001 $T ber.pipeline predict --split test --tag "$FINAL" --redo norm > "$L.predict.log" 2>&1
+step "4/4 v6 test candidates, predict with the stage-1 candidate trim (p >= 0.01), validate"
+BER_CAND_TRIM=0.01 $T ber.pipeline predict --split test --tag "$FINAL" --redo norm > "$L.predict.log" 2>&1
 step "done"
 grep -hE "blocking \(val\)|^best|reused model|\[timed\]" "$L.runA.log" "$L.train.log" 2>/dev/null | tee -a "$L.status"
 grep -hE "candidate trim|recipe|validator: |\[timed\]" "$L.predict.log" | tee -a "$L.status"

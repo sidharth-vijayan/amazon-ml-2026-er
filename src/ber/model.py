@@ -330,9 +330,9 @@ def predict(booster: TwoStageModel | lgb.Booster, feats: pd.DataFrame,
 
     cand_trim (BER_CAND_TRIM, default 0 = off) makes stage 1 the last candidate filter: pairs whose
     stage-1 probability is below it are dropped before the stage-2 context is built, and only the
-    remaining pairs are returned (they are the candidate set). On full_v5 validation a trim of 0.001
-    cut 7.9 -> 4.5 candidates per S1 with no F0.5 change (0.97424 -> 0.97427): the removed pairs
-    only ever lower a competitor's second-best score, which stage 2 barely uses.
+    remaining pairs are returned (they are the candidate set). On full_v5 validation a trim of 0.01
+    cut 7.9 -> 3.8 candidates per S1 with no F0.5 change (0.97424 both; 0.001 gave 4.5 per S1) and
+    pair recall 0.9542 -> 0.9538: the removed pairs are never selected by the decision step.
     """
     trim = cand_trim if cand_trim is not None else float(os.environ.get("BER_CAND_TRIM", "0"))
     if isinstance(booster, lgb.Booster):

@@ -146,6 +146,7 @@ class TwoStageModel:
     iso_x: np.ndarray | None = None
     iso_y: np.ndarray | None = None
     validation_scores: pd.DataFrame | None = None
+    reused_validation_scores: pd.DataFrame | None = None   # set by BER_STAGE1_FROM training (not saved)
 
     def save_model(self, path: str) -> None:
         """Save every model and calibration curve under the requested model directory."""
@@ -202,7 +203,8 @@ def train(df: pd.DataFrame, rounds: int = 3000,
     cols = feature_cols(df)
     params1 = {**PARAMS, "learning_rate": float(os.environ.get("BER_STAGE1_LR", PARAMS["learning_rate"]))}
     reuse = os.environ.get("BER_STAGE1_FROM", "")
-    reused = load_model(str(config.MODELS / reuse / "model.json")).stage1 if reuse else None
+    old_model = load_model(str(config.MODELS / reuse / "model.json")) if reuse else None
+    reused = old_model.stage1 if reuse else None
     folds = fold_of(df["s1_rid"].to_numpy())
     labels = df["label"].to_numpy(np.int8)
     oof = np.empty(len(df), np.float32)
@@ -256,7 +258,11 @@ def train(df: pd.DataFrame, rounds: int = 3000,
         print("isotonic calibration skipped: busy-bin error <= 0.02")
     ids = df.loc[val, ["s1_rid", "cand_rid"]].reset_index(drop=True)
     ids["prob"] = calibrated
-    return TwoStageModel(stage1, stage2, iso_x, iso_y, ids)
+    model = TwoStageModel(stage1, stage2, iso_x, iso_y, ids)
+    if old_model is not None:   # A/B on the same pairs and context: the reused model's own stage 2 + calibration
+        old_raw = _predict_booster(old_model.stage2, stage2_frame.loc[val])
+        model.reused_validation_scores = ids.assign(prob=_calibrate(old_raw, old_model.iso_x, old_model.iso_y))
+    return model
 
 
 def predict(booster: TwoStageModel | lgb.Booster, feats: pd.DataFrame,

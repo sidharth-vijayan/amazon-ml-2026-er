@@ -104,6 +104,11 @@ def run_train(split: str, tag: str, redo: set, sample: float = 1.0) -> None:
     scores = booster.validation_scores
     scores.to_parquet(config.MODELS / tag / "val_scores.parquet", index=False)   # fold-0 probs for error analysis
     results = {r: report(decide.apply(scores, r), gt, val_s1, TEST_MIX) for r in RECIPES}
+    if booster.reused_validation_scores is not None:   # BER_STAGE1_FROM: the reused model on the same pairs
+        booster.reused_validation_scores.to_parquet(config.MODELS / tag / "val_scores_reused.parquet", index=False)
+        for r in ["ef", "o2o+ef"]:
+            m = report(decide.apply(booster.reused_validation_scores, r), gt, val_s1, TEST_MIX)
+            print(f"reused model  {r:7s} f05={m['f05']:.5f} P={m['precision_micro']:.4f} R={m['recall_micro']:.4f}")
     for r, m in sorted(results.items(), key=lambda x: -x[1]["f05"]):
         print(f"{r:12s} f05={m['f05']:.5f} P={m['precision_micro']:.4f} R={m['recall_micro']:.4f} "
               f"singletons={m['f05_singletons']:.4f}")

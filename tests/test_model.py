@@ -107,3 +107,23 @@ def test_cand_trim_returns_only_pairs_passing_stage_one():
     assert len(full) == len(feats)
     assert len(trimmed) == int((p1 >= 0.5).sum()) < len(feats)
     assert set(trimmed["cand_rid"]) == set(feats.loc[p1 >= 0.5, "cand_rid"])
+
+
+def test_stage1_reuse_reports_the_reused_model_on_the_same_pairs(monkeypatch, tmp_path):
+    """BER_STAGE1_FROM keeps the saved stage-1 models and scores the old stage 2 on the same validation pairs."""
+    from ber import config
+    rng = np.random.default_rng(2)
+    s1 = np.repeat(10_000_000_000 + np.arange(2000), 3)
+    label = np.tile([1, 0, 0], 2000).astype(np.int8)
+    df = pd.DataFrame({"s1_rid": s1, "cand_rid": 20_000_000_000 + np.arange(len(s1)),
+                       "f_x": label + rng.normal(0, 0.3, len(s1)), "label": label})
+    monkeypatch.setattr(config, "MODELS", tmp_path)
+    first = train(df, rounds=20)
+    first.save_model(str(tmp_path / "old" / "model.json"))
+    monkeypatch.setenv("BER_STAGE1_FROM", "old")
+    second = train(df, rounds=20)
+    assert [b.model_to_string() for b in second.stage1] == [b.model_to_string() for b in first.stage1]
+    old = second.reused_validation_scores
+    assert old is not None and len(old) == len(second.validation_scores)
+    # same pairs and context; only the calibration differs (saved full curve vs the cross-fit display curve)
+    assert ((old["prob"] > 0.5) == (first.validation_scores["prob"] > 0.5)).mean() > 0.99

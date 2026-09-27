@@ -164,8 +164,13 @@ missed by the passes. Letting the pruner rank long lists was the single largest 
 
 **Threshold selection method:** there is no global threshold.
 - For each S1, we choose how many of its top candidates to predict (0 to 16) by maximising expected F0.5
-  under the calibrated probabilities (Monte Carlo over independent Bernoulli outcomes). Predicting nothing is
-  one of the options, which is how singletons are handled.
+  under the calibrated probabilities, treating the candidates as independent Bernoulli outcomes. Predicting
+  nothing is one of the options, which is how singletons are handled.
+- The expectation is computed exactly (`decide.expected_f05_exact`). The number of true matches among the
+  chosen top k and among the remaining candidates both follow Poisson-binomial distributions, built with
+  prefix and suffix convolutions, and F0.5 = 1.25·TP / (k + 0.25·G) is averaged over both. Our first version
+  sampled 256 outcomes and scored 0.97437 or 0.97439 depending on the seed. The exact version scored 0.97440
+  and runs six times faster (5 s for the validation fold).
 - On validation this beat every fixed threshold we tried (0.974 against 0.968 for the best threshold).
   Adding a one-to-one step first (each S2/S3 record keeps only its most probable S1) scored the same, because
   the context features already carry that competition.

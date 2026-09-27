@@ -157,6 +157,8 @@ def test_blend_scores_averages_logits_on_matching_pairs():
     assert abs(out["prob"].iloc[0] - 0.75) < 1e-3 and abs(out["prob"].iloc[1] - 0.2) < 1e-3
     with pytest.raises(ValueError):
         blend_scores([a, b.iloc[:1]])
+    w = blend_scores([a, b], [3, 1])["prob"].iloc[0]   # logit 0.75*logit(0.9) + 0.25*logit(0.5)
+    assert abs(w - 1 / (1 + np.exp(-0.75 * np.log(9)))) < 1e-4
 
 
 def test_also_stage2_scores_the_same_pairs(monkeypatch, tmp_path):

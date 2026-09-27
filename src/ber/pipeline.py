@@ -147,7 +147,9 @@ def run_predict(split: str, tag: str, recipe: str, redo: set) -> None:
         print("validator:", "PASS" if run_validator(out) else "FAILED or not run")
     if "prob_also" in scores:   # BER_ALSO_STAGE2: also write the logit blend of both stage-2 models
         key = ["s1_rid", "cand_rid"]
-        blend = blend_scores([scores[key + ["prob"]], scores[key + ["prob_also"]].rename(columns={"prob_also": "prob"})])
+        w = float(os.environ.get("BER_BLEND_W", "0.5"))   # weight of this model's stage 2
+        blend = blend_scores([scores[key + ["prob"]], scores[key + ["prob_also"]].rename(columns={"prob_also": "prob"})],
+                             [w, 1 - w])
         blend_out = config.OUTPUT / f"{split}_{tag}_blend"
         write_submission(norm[["rid", "entity_id", "src"]], decide.apply(blend, recipe), blend[key], blend_out)
         if split == "test":
@@ -159,8 +161,11 @@ def run_predict(split: str, tag: str, recipe: str, redo: set) -> None:
     print("stage times:", json.dumps(STAGE_LOG))
 
 
-def blend_scores(parts: list[pd.DataFrame]) -> pd.DataFrame:
-    """Mean of the models' logits over the same scored pairs (each part: s1_rid, cand_rid, prob)."""
+def blend_scores(parts: list[pd.DataFrame], weights: list[float] | None = None) -> pd.DataFrame:
+    """Weighted mean (default: plain mean) of the models' logits over the same scored pairs.
+
+    Each part has s1_rid, cand_rid, prob; the pairs come from the first part and must all be in the others.
+    """
     key = ["s1_rid", "cand_rid"]
     base = parts[0][key]
     logits = []
@@ -170,22 +175,32 @@ def blend_scores(parts: list[pd.DataFrame]) -> pd.DataFrame:
             raise ValueError("models to blend must have scored exactly the same pairs")
         p = np.clip(p.to_numpy(np.float64), 1e-6, 1 - 1e-6)
         logits.append(np.log(p / (1 - p)))
-    return base.assign(prob=(1 / (1 + np.exp(-np.mean(logits, axis=0)))).astype(np.float32))
+    w = np.full(len(parts), 1 / len(parts)) if weights is None else np.asarray(weights, np.float64) / np.sum(weights)
+    return base.assign(prob=(1 / (1 + np.exp(-np.tensordot(w, logits, axes=1)))).astype(np.float32))
 
 
-def run_blend(split: str, tags: list[str], tag: str, recipe: str | None) -> None:
+def run_blend(split: str, tags: list[str], tag: str, recipe: str | None, weights: list[float] | None = None) -> None:
     """Blend saved {split}_scores of several models (same candidate pairs), decide and write the submission.
+
+    A score file with a prob_also column (BER_ALSO_STAGE2) counts as two models, so a blend written by predict
+    can be re-decided with other weights without re-scoring.
 
     On fold 0, averaging two two-stage models' logits scored above either model (full_v5 0.97424, runA
     0.97437, blend 0.97446).
     """
-    parts = [pd.read_parquet(config.MODELS / t / f"{split}_scores.parquet") for t in tags]
-    scores = blend_scores(parts)
+    key = ["s1_rid", "cand_rid"]
+    parts = []
+    for t in tags:
+        sc = pd.read_parquet(config.MODELS / t / f"{split}_scores.parquet")
+        parts.append(sc[key + ["prob"]])
+        if "prob_also" in sc:
+            parts.append(sc[key + ["prob_also"]].rename(columns={"prob_also": "prob"}))
+    scores = blend_scores(parts, weights)
     recipe = recipe or json.loads((config.MODELS / tags[0] / "recipe.json").read_text())["recipe"]
     matches = decide.apply(scores, recipe)
     out = config.OUTPUT / f"{split}_{tag}"
     write_submission(load(split, "records", ["rid", "entity_id", "src"]), matches, scores[["s1_rid", "cand_rid"]], out)
-    print(f"blend of {tags}, recipe {recipe}: {len(matches):,} matched pairs over {len(scores):,} candidates")
+    print(f"blend of {tags} ({len(parts)} models, weights {weights or 'equal'}), recipe {recipe}: {len(matches):,} matched pairs over {len(scores):,} candidates")
     if split == "test":
         print("validator:", "PASS" if run_validator(out) else "FAILED or not run")
 
@@ -194,6 +209,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["train", "predict", "blend"])
     ap.add_argument("--tags", default="", help="blend only: comma list of model tags whose saved scores to average")
+    ap.add_argument("--weights", default="", help="blend only: comma list of logit weights (default: equal)")
     ap.add_argument("--split", required=True)
     ap.add_argument("--tag", required=True)
     ap.add_argument("--decide", default=None, help="decision recipe for predict, e.g. 'o2o+ef'")
@@ -204,6 +220,7 @@ if __name__ == "__main__":
     if a.cmd == "train":
         run_train(a.split, a.tag, redo, a.sample)
     elif a.cmd == "blend":
-        run_blend(a.split, [t for t in a.tags.split(",") if t], a.tag, a.decide)
+        run_blend(a.split, [t for t in a.tags.split(",") if t], a.tag, a.decide,
+                  [float(w) for w in a.weights.split(",") if w] or None)
     else:
         run_predict(a.split, a.tag, a.decide, redo)

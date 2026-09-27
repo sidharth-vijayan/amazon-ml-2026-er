@@ -60,7 +60,7 @@ if __name__ == "__main__":
     validator = REPO / "data" / "raw" / "student_resource" / "utils" / "validate_submission.py"
     res = subprocess.run([sys.executable, str(validator), "--matching", str(build / "output" / "matching_results.tsv"),
                           "--candidate", str(build / "output" / "candidate_pairs.tsv"),
-                          "--test-dir", str(REPO / "data" / "raw" / "student_resource" / "dataset" / "test")])
+                          "--test-dir", str(REPO / "data" / "raw" / "student_resource" / "dataset" / "test"), "--check-ids"])
     if res.returncode != 0:
         sys.exit("validator FAILED on the packaged outputs; zip not written")
 

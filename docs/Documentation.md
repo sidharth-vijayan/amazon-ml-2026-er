@@ -199,6 +199,15 @@ Where the remaining loss comes from, before v4 (counterfactuals on a 25% sample 
 recovering all blocking misses would add +0.029, removing all false positives +0.009, and recovering the
 matcher's misses +0.008. That is why the last two iterations went into blocking.
 
+The same breakdown for full_v5 (v5 blocking, whole validation fold):
+- **Blocking** cost 0.0155 (India 0.0239, US 0.0099): 70,070 true pairs never became candidates.
+- **Matching** cost 0.0103: 0.0056 from rejected true matches, 0.0031 from extra false matches and 0.0017 from
+  false matches on S1 entities that have no true match.
+- Of the 26,622 true pairs the model saw but rejected, 37% had an empty address on one side, against 2% of the
+  accepted true pairs. Their median probability was 0.42, so these are name-only decisions on common names.
+- The 6,637 false matches had a median probability of 0.90. The remaining precision errors are confident ones,
+  mostly generated near-copies that differ only in the house number.
+
 - **Common false positives (wrong merges):**
   - Generated near-copies: the same street with the house number shifted by a few units ("142" vs "143
     Avenue du Truc"), often with one name word swapped.

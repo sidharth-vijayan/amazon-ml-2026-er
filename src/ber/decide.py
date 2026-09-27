@@ -55,14 +55,60 @@ def expected_f05(scores: pd.DataFrame, max_k: int = 16, n_samples: int = 256, mi
     return s[pos < best_k[codes]]
 
 
+def exact_ef_table(p: np.ndarray) -> np.ndarray:
+    """Exact E[F0.5] of predicting the top k = 0..m candidates, per row of sorted probabilities p (n x m).
+
+    With independent Bernoulli labels, TP (true among the top k) and R (true among the rest) are independent
+    Poisson-binomial counts, so E[F0.5 | k] = sum over t, r of P(TP = t) P(R = r) 1.25 t / (k + 0.25 (t + r)),
+    and k = 0 scores P(no true match). Zero-probability padding columns only ever add false positives.
+    """
+    n, m = p.shape
+    p = p.astype(np.float64)
+    pre = [np.ones((n, 1))]                      # pre[k]: distribution of TP over the first k candidates
+    for k in range(m):
+        d, nd = pre[-1], np.zeros((n, k + 2))
+        nd[:, :-1] += d * (1 - p[:, k:k + 1])
+        nd[:, 1:] += d * p[:, k:k + 1]
+        pre.append(nd)
+    suf = [None] * m + [np.ones((n, 1))]         # suf[k]: distribution of R over candidates k..m-1
+    for k in range(m - 1, -1, -1):
+        d, nd = suf[k + 1], np.zeros((n, m - k + 1))
+        nd[:, :-1] += d * (1 - p[:, k:k + 1])
+        nd[:, 1:] += d * p[:, k:k + 1]
+        suf[k] = nd
+    ef = np.empty((n, m + 1))
+    ef[:, 0] = suf[0][:, 0]
+    for k in range(1, m + 1):
+        t, r = np.arange(k + 1)[:, None], np.arange(m - k + 1)[None, :]
+        ef[:, k] = np.einsum("nt,nr,tr->n", pre[k], suf[k], 1.25 * t / (k + 0.25 * (t + r)))
+    return ef
+
+
+def expected_f05_exact(scores: pd.DataFrame, max_k: int = 16, min_prob: float = 0.005,
+                       chunk: int = 50_000) -> pd.DataFrame:
+    """expected_f05 with E[F0.5] computed exactly (exact_ef_table) instead of by Monte Carlo sampling."""
+    s = scores[scores["prob"] >= min_prob].sort_values(["s1_rid", "prob"], ascending=[True, False])
+    s = s.groupby("s1_rid", sort=False).head(max_k)
+    if s.empty:
+        return s
+    codes, uniq = pd.factorize(s["s1_rid"])
+    pos = s.groupby("s1_rid", sort=False).cumcount().to_numpy()
+    P = np.zeros((len(uniq), max_k), dtype=np.float32)
+    P[codes, pos] = s["prob"].to_numpy()
+    best_k = np.concatenate([exact_ef_table(P[i:i + chunk]).argmax(1) for i in range(0, len(uniq), chunk)])
+    return s[pos < best_k[codes]]
+
+
 def apply(scores: pd.DataFrame, spec: str) -> pd.DataFrame:
-    """Apply a decision recipe such as 't:0.5', 'o2o+t:0.4', 'ef' or 'o2o+ef' (steps run left to right)."""
+    """Apply a decision recipe such as 't:0.5', 'o2o+t:0.4', 'ef', 'efx' or 'o2o+ef' (steps run left to right)."""
     s = scores
     for step in spec.split("+"):
         if step == "o2o":
             s = one_to_one(s)
         elif step == "ef":
             s = expected_f05(s)
+        elif step == "efx":
+            s = expected_f05_exact(s)
         elif step.startswith("t:"):
             s = threshold(s, float(step[2:]))
         else:

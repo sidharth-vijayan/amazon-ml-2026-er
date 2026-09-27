@@ -91,6 +91,56 @@ def _sibling_scores(cids: np.ndarray, sibling_ids: np.ndarray,
     return result
 
 
+SIBLING_COLS = ["f_ctx2_addr_any", "f_ctx2_addr_same", "f_ctx2_name_any", "f_ctx2_name_same",
+                "f_ctx2_nums_any", "f_ctx2_nums_same", "f_ctx2_n_any", "f_ctx2_n_same"]
+
+
+def sibling_evidence(feats: pd.DataFrame, probabilities: np.ndarray, norm: pd.DataFrame | None,
+                     conf: float = 0.5, chunk: int = 4_000_000) -> pd.DataFrame:
+    """Compare each candidate with ALL other confident candidates of its S1 (stage-1 prob >= conf).
+
+    The records of one business inside one source are near-copies of the same corrupted text: the same
+    inserted house number ("HN 786"), the same typo'd street number ("252" for "2520"), the same name
+    variant. So agreeing with a confident sibling from the same source is strong evidence for a pair (and a
+    different inserted number is evidence against). For each pair: best address / name token-set score and
+    exact house-number agreement against any confident sibling and against same-source ones, plus counts.
+    """
+    n = len(feats)
+    out = {c: np.zeros(n, np.float32) for c in SIBLING_COLS}
+    if norm is None or not n or not {"addr_norm", "name_norm", "addr_numbers"} <= set(norm.columns):
+        return pd.DataFrame(out, index=feats.index)
+    sids = feats["s1_rid"].to_numpy(np.int64)
+    cids = feats["cand_rid"].to_numpy(np.int64)
+    sure = np.flatnonzero(np.asarray(probabilities) >= conf)
+    pairs = pd.DataFrame({"s1": sids, "i": np.arange(n)}).merge(pd.DataFrame({"s1": sids[sure], "j": sure}), on="s1")
+    pairs = pairs[pairs["i"].to_numpy() != pairs["j"].to_numpy()]
+    i, j = pairs["i"].to_numpy(), pairs["j"].to_numpy()
+    del pairs
+    frame = pd.DataFrame({"i": i, "same": (cids[i] // 10**10) == (cids[j] // 10**10)})
+    rids = norm["rid"].to_numpy()
+    for col, key in (("addr_norm", "addr"), ("name_norm", "name"), ("addr_numbers", "nums")):
+        look = pd.Series(norm[col].to_numpy(), index=rids)
+        vals = np.zeros(len(i), np.float32)
+        for start in range(0, len(i), chunk):
+            a = look.reindex(cids[i[start:start + chunk]]).fillna("").astype(str).to_numpy()
+            b = look.reindex(cids[j[start:start + chunk]]).fillna("").astype(str).to_numpy()
+            if key == "nums":
+                v = ((a == b) & (a != "")).astype(np.float32) * 100
+            else:
+                v = process.cpdist(a.tolist(), b.tolist(), scorer=fuzz.token_set_ratio, workers=-1, dtype=np.float32)
+                v[(a == "") | (b == "")] = 0
+            vals[start:start + chunk] = v
+        frame[key] = vals
+    for scope, part in (("any", frame), ("same", frame[frame["same"].to_numpy()])):
+        g = part.groupby("i")
+        best = g[["addr", "name", "nums"]].max()
+        at = best.index.to_numpy()
+        for key in ("addr", "name", "nums"):
+            out[f"f_ctx2_{key}_{scope}"][at] = best[key].to_numpy(np.float32)
+        out[f"f_ctx2_n_{scope}"][at] = g.size().to_numpy(np.float32)
+    return pd.DataFrame(out, index=feats.index)
+
+
 def context_features(feats: pd.DataFrame, probabilities: np.ndarray,
                      norm: pd.DataFrame | None = None) -> pd.DataFrame:
     """Compare each pair with competitors of its S1 and candidate record."""
@@ -124,6 +174,8 @@ def context_features(feats: pd.DataFrame, probabilities: np.ndarray,
         "f_ctx_sibling_addr": _sibling_scores(cids, sibling_ids, norm, "addr_norm"),
     })
     context.index = feats.index
+    if os.environ.get("BER_CTX_V2", "") == "1":   # sibling evidence (v6s2 models were trained with it)
+        context = pd.concat([context, sibling_evidence(feats, probabilities, norm)], axis=1)
     return context
 
 

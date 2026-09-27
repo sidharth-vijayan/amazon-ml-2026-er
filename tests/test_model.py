@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 
-from ber.model import _predict_booster, calibration_bins, context_features, orphan_keep, predict, train
+from ber.model import _predict_booster, calibration_bins, context_features, orphan_keep, predict, sibling_evidence, train
 from scripts.error_analysis import worst_errors
 
 
@@ -127,3 +127,20 @@ def test_stage1_reuse_reports_the_reused_model_on_the_same_pairs(monkeypatch, tm
     assert old is not None and len(old) == len(second.validation_scores)
     # same pairs and context; only the calibration differs (saved full curve vs the cross-fit display curve)
     assert ((old["prob"] > 0.5) == (first.validation_scores["prob"] > 0.5)).mean() > 0.99
+
+
+def test_sibling_evidence_uses_confident_same_source_copies():
+    """A record sharing a confident same-source sibling's corrupted address scores high; others do not."""
+    s1 = 10_000_000_001
+    good, sib, other_src, bad = 20_000_000_001, 20_000_000_002, 30_000_000_003, 20_000_000_004
+    feats = pd.DataFrame({"s1_rid": [s1] * 4, "cand_rid": [good, sib, other_src, bad]})
+    p = np.array([0.3, 0.9, 0.9, 0.3], np.float32)
+    norm = pd.DataFrame({"rid": [good, sib, other_src, bad],
+                         "addr_norm": ["252 riverfront dr", "252 riverfront dr", "2520 riverfront dr", "9 elm st"],
+                         "name_norm": ["jhcnn ray llc", "johnson ray llc", "johnson ray llc", "ray llc"],
+                         "addr_numbers": ["252", "252", "2520", "9"]})
+    ev = sibling_evidence(feats, p, norm)
+    assert ev.loc[0, "f_ctx2_nums_same"] == 100 and ev.loc[0, "f_ctx2_addr_same"] == 100
+    assert ev.loc[0, "f_ctx2_n_same"] == 1 and ev.loc[0, "f_ctx2_n_any"] == 2
+    assert ev.loc[3, "f_ctx2_nums_any"] == 0 and ev.loc[3, "f_ctx2_addr_same"] < 50
+    assert ev.loc[1, "f_ctx2_n_same"] == 0 and ev.loc[1, "f_ctx2_n_any"] == 1   # itself is not its own sibling

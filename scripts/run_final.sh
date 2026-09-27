@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Reproduces the final submission end to end (Linux, or Git Bash on Windows), from the repo root or anywhere:
 #   bash scripts/run_final.sh [v6s2|v6]
-#     v6s2 (default): stage-1 models from runA, stage 2 refit on the v6 candidate pairs
+#     v6s2 (default): stage-1 models from runA, stage 2 refit on the v6 candidate pairs with sibling evidence
 #     v6:             the runA model as trained (stage 1 and stage 2), scored on the v6 candidate pairs
 # About 12 hours on a 20-core / 24 GB laptop (blocking dominates). Needs the starter kit at data/raw/student_resource/.
 # Outputs: output/test_<v6s2|v6>/matching_results.tsv and candidate_pairs.tsv, checked by the official validator.
@@ -36,6 +36,8 @@ BER_BLOCK_KW='{"top_k": 100, "tfidf_top_k": 5, "name_tfidf_top_k": 5}' BER_PRUNE
 
 export BER_BLOCK_KW='{"top_k": 250, "tfidf_top_k": 5, "name_tfidf_top_k": 5}' BER_PRUNER_INLINE_KEEP=25
 step "3/4 v6 train candidates (cap 250, keep 25) and the final model"
+# v6s2's stage 2 also uses the sibling-evidence context (model.sibling_evidence); set for train and predict
+[ "$FINAL" = v6s2 ] && export BER_CTX_V2=1
 if [ "$FINAL" = v6s2 ]; then
   BER_STAGE1_FROM=runA $T ber.pipeline train --split train --tag v6s2 --redo norm --sample 1.0 > "$L.train.log" 2>&1
 else

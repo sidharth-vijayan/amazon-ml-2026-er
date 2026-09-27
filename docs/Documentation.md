@@ -33,6 +33,7 @@ Facts we measured on the 12.5M training records, and how each shaped the design:
 | Distractors are generated near-copies of real S1 records: house number shifted by 1–10, one name word changed, a different business at the same address | Precision needs number-aware features, and comparing a pair with the other candidates of the same S1 and of the same S2/S3 |
 | English names written in Indian scripts ("बेस्ट इंफोटेक लिमिटेड" = "Best Infotech Limited"): about 28% of India's blocking misses and about half of India's false matches in our first full run | We wrote a Unicode-block transliteration and phonetic key (section 3.1) |
 | Website/handle forms ("maisonlamicalesas.com", "#murrayunited"), rename notes ("Wexjax formerly Horizon Mountain Securities LP"), empty addresses | Name keys ignore spacing, legal words and web fragments; the phonetic key uses the former name |
+| Records of one business inside one source are copies of the same corrupted text: the same inserted house number ("#7-67"), the same typo in the address, the same name variant. Look-alike false matches carry different inserted numbers | Stage 2 compares each candidate with the S1's confident candidates, same-source and any-source (sibling evidence, section 4); empty-address twins of a strong candidate are added in blocking (section 3.3) |
 | Test has more S2/S3 records per S1 than train (5.8 vs 4.7) and a country (France) that is absent from train | Validation precision is optimistic; every feature is country-neutral; French knowledge lives only in normalisation dictionaries |
 
 The most expensive lesson was about **density**. Our first blocker was tuned on a 10% development pack. It kept
@@ -48,10 +49,12 @@ accepted only on a one-third-density "mid pack" or on full train.
 indexed by the character's position inside the ISCII-derived Unicode blocks, shared by all nine Indic scripts,
 so English and Indian-script spellings of the same name collide. (2) Recall-first blocking in which a trained
 pruner, not a hand-tuned similarity cap, decides which candidates survive. It runs inside the blocking loop,
-so each S1 can be offered up to 100 candidates without running out of memory.
+so each S1 can be offered up to 250 candidates without running out of memory. (3) Sibling evidence in the
+second matching stage: a candidate is compared with the S1's other confident candidates, because records of
+one business inside a source are copies of the same corrupted text.
 
 Pipeline: `normalize → blocking (9 passes, per country) → stage-0 pruner → pair features → two-stage LightGBM
-→ one-to-one + expected-F0.5 decision`.
+→ exact expected-F0.5 decision per S1`.
 
 ---
 
@@ -112,6 +115,10 @@ Key design choices:
   0.01 are dropped before stage 2. On validation this cut 7.9 → 3.8 candidates per S1 with identical F0.5
   (pair recall 0.9542 → 0.9538): the decision step never selects such pairs. `candidate_pairs.tsv` lists
   exactly the pairs that stage 2 scored.
+- **Two-hop exact-name twins.** After selection, an S2/S3 record with an empty address is added to an S1 when
+  its normalised name exactly equals that of a same-source record among the S1's five best candidates
+  (`blocking.two_hop_names`; name groups of 2–20 records only). These twins are the within-source copies
+  described in section 2.1, and without an address the cheap score ranked them below look-alikes.
 
 Our error analysis showed about 98% of the remaining v4 misses were cut by the old cheap-score cap of 25, not
 missed by the passes. Letting the pruner rank long lists was the single largest recall gain.
@@ -151,6 +158,9 @@ missed by the passes. Letting the pruner rank long lists was the single largest 
 - **Stage-2 context features:** the pair's stage-1 probability compared with the best and second-best
   candidate of the same S1 and of the same S2/S3 record, and the strongest similarity to a sibling candidate.
   Near-duplicate S2/S3 records of one business support each other.
+- **Sibling evidence:** for each pair, its best name and address token-set similarity and exact address-number
+  agreement with any confident candidate (stage-1 p ≥ 0.5) of the same S1, separately for candidates from the
+  same source and from any source, plus how many such candidates there are (`model.sibling_evidence`).
 
 **Model type:**
 - **Stage 1:** four LightGBM models (127 leaves, learning rate 0.08, early stopping), each trained with one

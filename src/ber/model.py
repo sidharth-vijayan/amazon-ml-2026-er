@@ -38,12 +38,12 @@ def add_labels(feats: pd.DataFrame, gt: pd.DataFrame) -> pd.DataFrame:
 
 
 def _fit(df: pd.DataFrame, cols: list[str], fit_mask: np.ndarray,
-         valid_mask: np.ndarray, rounds: int) -> lgb.Booster:
+         valid_mask: np.ndarray, rounds: int, params: dict = PARAMS) -> lgb.Booster:
     """Fit one unweighted binary LightGBM with early stopping on held-out rows."""
     train_set = lgb.Dataset(df.loc[fit_mask, cols], label=df.loc[fit_mask, "label"])
     valid_set = lgb.Dataset(df.loc[valid_mask, cols], label=df.loc[valid_mask, "label"],
                             reference=train_set)
-    return lgb.train(PARAMS, train_set, rounds, valid_sets=[valid_set],
+    return lgb.train(params, train_set, rounds, valid_sets=[valid_set],
                      callbacks=[lgb.early_stopping(100), lgb.log_evaluation(200)])
 
 
@@ -183,8 +183,13 @@ def _calibrate(p: np.ndarray, x: np.ndarray | None,
 
 def train(df: pd.DataFrame, rounds: int = 3000,
           norm: pd.DataFrame | None = None) -> TwoStageModel:
-    """Fit four stage-1 OOF models, context model, and held-out calibrator."""
+    """Fit four stage-1 OOF models, context model, and held-out calibrator.
+
+    BER_STAGE1_LR overrides the stage-1 learning rate (default 0.05): on full train every stage-1
+    model was still improving at 3000 rounds, while stage 2 had flattened.
+    """
     cols = feature_cols(df)
+    params1 = {**PARAMS, "learning_rate": float(os.environ.get("BER_STAGE1_LR", PARAMS["learning_rate"]))}
     folds = fold_of(df["s1_rid"].to_numpy())
     labels = df["label"].to_numpy(np.int8)
     oof = np.empty(len(df), np.float32)
@@ -194,7 +199,7 @@ def train(df: pd.DataFrame, rounds: int = 3000,
         mask = folds == held
         fit = (~val) & (~mask)
         print(f"stage 1: leave out fold {held} ({mask.sum():,} pairs)")
-        booster = _fit(df, cols, fit, mask, rounds)
+        booster = _fit(df, cols, fit, mask, rounds, params1)
         oof[mask] = _predict_booster(booster, df.loc[mask, cols])
         stage1.append(booster)
     oof[val] = 0
@@ -240,10 +245,11 @@ def predict(booster: TwoStageModel | lgb.Booster, feats: pd.DataFrame,
             norm: pd.DataFrame | None = None,
             stage1_models: int | None = None,
             stage1_iterations: int | None = None) -> pd.DataFrame:
-    """Predict calibrated pair probabilities; cap stage-one trees for test speed.
+    """Predict calibrated pair probabilities with every stage-one tree (as in training).
 
-    The default 500-tree cap was validated on the pruned dev candidates. Set
-    BER_STAGE1_ITERATIONS=0 to score every tree when time permits.
+    Stage 2 was trained on context built from all stage-one trees, so capping them at test time
+    shifts its inputs: on full_v3 validation a 500-tree cap scored 0.9513 vs 0.9540 with all trees.
+    BER_STAGE1_ITERATIONS=N caps the trees only when speed matters more (0 = all).
     """
     if isinstance(booster, lgb.Booster):
         p = _predict_booster(booster, feats)
@@ -251,7 +257,7 @@ def predict(booster: TwoStageModel | lgb.Booster, feats: pd.DataFrame,
         n_first = (stage1_models if stage1_models is not None else
                    int(os.environ.get("BER_STAGE1_MODELS", len(booster.stage1))))
         n_rounds = (stage1_iterations if stage1_iterations is not None else
-                    int(os.environ.get("BER_STAGE1_ITERATIONS", "500")))
+                    int(os.environ.get("BER_STAGE1_ITERATIONS", "0")))
         if not 1 <= n_first <= len(booster.stage1) or n_rounds < 0:
             raise ValueError("invalid stage-one inference model count or iteration limit")
         p = np.zeros(len(feats), np.float32)

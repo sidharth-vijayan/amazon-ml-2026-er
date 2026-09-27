@@ -42,7 +42,7 @@ def _peak_gb() -> float:
     return round(getattr(mi, "peak_wset", mi.rss) / 1e9, 2)
 
 
-RECIPES = ["t:0.3", "t:0.4", "t:0.5", "t:0.6", "o2o+t:0.3", "o2o+t:0.4", "o2o+t:0.5", "o2o+t:0.6", "ef", "o2o+ef"]
+RECIPES = ["t:0.3", "t:0.4", "t:0.5", "t:0.6", "o2o+t:0.3", "o2o+t:0.4", "o2o+t:0.5", "o2o+t:0.6", "ef", "o2o+ef", "efx", "o2o+efx"]
 
 
 def _stage(split: str, name: str, fn, redo: set) -> pd.DataFrame:

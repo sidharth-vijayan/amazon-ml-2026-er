@@ -47,6 +47,8 @@ if [ "$FINAL" = v6s2 ]; then
   BER_STAGE1_FROM=runA $T ber.pipeline train --split train --tag v6s2 --redo features --sample 1.0 > "$L.train.log" 2>&1
 else
   mkdir -p data/models/v6 && cp data/models/runA/*.json data/models/runA/stage*.txt data/models/v6/
+  # exact expected-F0.5 decision (decide.expected_f05_exact): fold 0 0.97440 vs 0.97437 for the sampled "ef"
+  echo '{"recipe": "efx"}' > data/models/v6/recipe.json
 fi
 
 step "4/4 v6 test candidates, predict with the stage-1 candidate trim (p >= 0.01), validate"

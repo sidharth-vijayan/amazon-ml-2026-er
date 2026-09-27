@@ -15,7 +15,7 @@ from rapidfuzz import fuzz, process
 from sklearn.isotonic import IsotonicRegression
 
 from . import config
-from .split import fold_of
+from .split import fold_of, sample_mask
 
 PARAMS = dict(objective="binary", learning_rate=0.05, num_leaves=127,
               min_data_in_leaf=100, feature_fraction=0.8, bagging_fraction=0.8,
@@ -175,6 +175,11 @@ def load_model(path: str) -> TwoStageModel | lgb.Booster:
     )
 
 
+def orphan_keep(s1_rid: np.ndarray, drop: float) -> np.ndarray:
+    """False for pairs of the stable `drop` share of S1 entities removed by BER_ORPHAN_DROP."""
+    return sample_mask(s1_rid, 1 - drop)
+
+
 def _calibrate(p: np.ndarray, x: np.ndarray | None,
                y: np.ndarray | None) -> np.ndarray:
     """Interpolate a fitted isotonic curve, or leave predictions unchanged."""
@@ -187,9 +192,17 @@ def train(df: pd.DataFrame, rounds: int = 3000,
 
     BER_STAGE1_LR overrides the stage-1 learning rate (default 0.05): on full train every stage-1
     model was still improving at 3000 rounds, while stage 2 had flattened.
+    BER_STAGE1_FROM=<tag> reuses that model's stage-1 fold models instead of fitting them (same
+    features and folds), so only stage 2 and the calibration are refit.
+    BER_ORPHAN_DROP=<share> removes the pairs of a stable share of S1 entities (all folds) before the
+    stage-2 context is built. Test has about twice as many unmatched S2/S3 records per S1 as train;
+    removing S1s turns their true records into such orphans, which then only compete for other S1s.
+    Validation and calibration use the reduced fold 0 as well, so they see test-like competition.
     """
     cols = feature_cols(df)
     params1 = {**PARAMS, "learning_rate": float(os.environ.get("BER_STAGE1_LR", PARAMS["learning_rate"]))}
+    reuse = os.environ.get("BER_STAGE1_FROM", "")
+    reused = load_model(str(config.MODELS / reuse / "model.json")).stage1 if reuse else None
     folds = fold_of(df["s1_rid"].to_numpy())
     labels = df["label"].to_numpy(np.int8)
     oof = np.empty(len(df), np.float32)
@@ -198,13 +211,18 @@ def train(df: pd.DataFrame, rounds: int = 3000,
     for held in range(1, config.N_FOLDS):
         mask = folds == held
         fit = (~val) & (~mask)
-        print(f"stage 1: leave out fold {held} ({mask.sum():,} pairs)")
-        booster = _fit(df, cols, fit, mask, rounds, params1)
+        print(f"stage 1: leave out fold {held} ({mask.sum():,} pairs)" + (f", reused from {reuse}" if reuse else ""))
+        booster = reused[held - 1] if reused else _fit(df, cols, fit, mask, rounds, params1)
         oof[mask] = _predict_booster(booster, df.loc[mask, cols])
         stage1.append(booster)
     oof[val] = 0
     for booster in stage1:
         oof[val] += _predict_booster(booster, df.loc[val, cols]) / len(stage1)
+    drop = float(os.environ.get("BER_ORPHAN_DROP", "0"))
+    if drop:
+        keep = orphan_keep(df["s1_rid"].to_numpy(), drop)
+        print(f"orphan simulation: removing the pairs of {drop:.0%} of S1 entities ({(~keep).sum():,} pairs)")
+        df, oof, labels, val = df.loc[keep], oof[keep], labels[keep], val[keep]
     print("building stage-2 context")
     context = context_features(df, oof, norm)
     all_cols = cols + list(context.columns)

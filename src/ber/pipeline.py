@@ -9,6 +9,7 @@ Every train run appends a line to experiments/results.jsonl.
 """
 import argparse
 import json
+import os
 import subprocess
 import time
 
@@ -20,7 +21,7 @@ from .blocking import generate_candidates
 from .evaluate import blocking_report, report
 from .features import compute_features
 from .io_utils import load, run_validator, write_submission
-from .model import add_labels, load_model, predict, train
+from .model import add_labels, load_model, orphan_keep, predict, train
 from .normalize import normalize_records
 from .split import is_val, sample_mask
 
@@ -87,6 +88,9 @@ def run_train(split: str, tag: str, redo: set, sample: float = 1.0) -> None:
     if sample < 1:
         s1 = s1[sample_mask(s1["rid"].to_numpy(), sample)]
     val_s1 = s1[is_val(s1["rid"].to_numpy())]
+    drop = float(os.environ.get("BER_ORPHAN_DROP", "0"))
+    if drop:   # S1 entities removed by the orphan simulation are not scored (see model.train)
+        val_s1 = val_s1[orphan_keep(val_s1["rid"].to_numpy(), drop)]
     blk = blocking_report(cands, gt, val_s1["rid"].to_numpy())
     print("blocking (val):", json.dumps(blk))
 

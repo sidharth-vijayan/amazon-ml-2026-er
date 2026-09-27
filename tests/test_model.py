@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 
-from ber.model import _predict_booster, calibration_bins, context_features
+from ber.model import _predict_booster, calibration_bins, context_features, orphan_keep, train
 from scripts.error_analysis import worst_errors
 
 
@@ -73,3 +73,20 @@ def test_worst_errors_uses_raw_record_text():
     fp, fn = worst_errors(scores, truth, norm, 40)
     assert fp.iloc[0]["cand_name"] == "Other"
     assert fn.iloc[0]["cand_address"] == "12 Rue"
+
+
+def test_orphan_drop_removes_whole_s1_entities_from_stage_two(monkeypatch):
+    """BER_ORPHAN_DROP removes about that share of S1 entities, with all their pairs, from fold 0 too."""
+    rng = np.random.default_rng(0)
+    s1 = np.repeat(10_000_000_000 + np.arange(3000), 3)
+    label = np.tile([1, 0, 0], 3000).astype(np.int8)
+    df = pd.DataFrame({"s1_rid": s1, "cand_rid": 20_000_000_000 + np.arange(len(s1)),
+                       "f_x": label + rng.normal(0, 0.3, len(s1)), "label": label})
+    monkeypatch.setenv("BER_ORPHAN_DROP", "0.2")
+    model = train(df, rounds=20)
+    keep = orphan_keep(np.unique(s1), 0.2)
+    assert 0.75 < keep.mean() < 0.85
+    gone = set(np.unique(s1)[~keep])
+    scored = model.validation_scores["s1_rid"]
+    assert len(scored) and not scored.isin(gone).any()
+    assert (scored.value_counts() == 3).all()

@@ -90,6 +90,7 @@ def norm_addr(raw: str) -> tuple:
     toks = [t for t in clean(raw.replace("<NULL>", " ")).split() if t not in _NULLS]
     # isdecimal (not isdigit): int() accepts any decimal digit, including Devanagari, but not "²"
     toks = [str(int(t)) if t.isdecimal() else ADDR_ABBR.get(t, t) for t in toks]
+    toks = [t for t in toks if t]                       # words mapped to "" (e.g. "bis") are dropped
     nums = sorted({t for t in toks if t.isdecimal()}, key=lambda x: (len(x), x))
     post = next((t for t in toks if t.isdecimal() and len(t) == 6), "")
     return " ".join(toks), post, " ".join(nums)

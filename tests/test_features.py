@@ -73,3 +73,23 @@ def test_small_name_edit_and_shifted_house_number():
     assert f.loc[0, "f_name_one_token_edit_1_2"] == 1
     assert f.loc[0, "f_name_first_token_only_diff"] == 1
     assert f.loc[0, "f_num_min_diff"] == 7
+
+
+def test_country_relative_core_and_phonetic_name_counts():
+    """Each new count includes only its source pool and exact country label."""
+    s1, s1_peer, foreign, s2, s3, blank = (10_000_000_001, 10_000_000_002,
+                                             10_000_000_003, 20_000_000_001,
+                                             30_000_000_001, 20_000_000_002)
+    norm = pd.DataFrame({
+        "rid": [s1, s1_peer, foreign, s2, s3, blank],
+        "src": [1, 1, 1, 2, 3, 2],
+        "country": ["France", "France", "India", "France", "France", "France"],
+        "name_core": ["rare shop", "rare shop", "rare shop", "rare shop", "rare shop", ""],
+        "name_phon": ["rr shp", "rr shp", "rr shp", "rr shp", "rr shp", ""],
+    })
+    cands = pd.DataFrame({"s1_rid": [s1, s1], "cand_rid": [s2, blank]})
+    result = compute_features(cands, norm, with_name_frequency=True)
+    assert result["f_s1_core_s1_count"].tolist() == [2, 2]
+    assert result["f_cand_core_other_count"].tolist() == [2, 0]
+    assert result["f_s1_phon_s1_count"].tolist() == [2, 2]
+    assert result["f_cand_phon_other_count"].tolist() == [2, 0]

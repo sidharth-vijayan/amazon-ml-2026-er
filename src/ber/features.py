@@ -1,6 +1,7 @@
 """Country independent, chunked pair features. CLI: python -m ber.features --split dev."""
 import argparse
 import math
+import os
 import re
 import time
 from collections import Counter
@@ -43,6 +44,22 @@ def _idf(norm):
     names = norm.loc[norm["src"] == 1, col].fillna("").astype(str)
     counts = Counter(w for name in names for w in set(name.split()))
     return {w: math.log1p((len(names) + 1) / (n + 1)) for w, n in counts.items()}
+
+
+def _name_counts(norm: pd.DataFrame, col: str) -> pd.Series:
+    """Count nonempty names within each country and source pool, keyed by rid.
+
+    Source 1 is one pool; sources 2 and 3 jointly form the other. Country
+    labels are grouped as data, so previously unseen labels work identically.
+    """
+    names = norm[col].fillna("").astype(str)
+    countries = (norm["country"].fillna("").astype(str) if "country" in norm
+                 else pd.Series("", index=norm.index))
+    frame = pd.DataFrame({"s1_pool": norm["src"].eq(1),
+                          "country": countries, "name": names})
+    counts = frame.groupby(["s1_pool", "country", "name"], sort=False)["name"].transform("size")
+    counts[frame["name"].eq("")] = 0
+    return pd.Series(counts.to_numpy(np.float32), index=norm["rid"].to_numpy())
 
 
 def _sets(a, b, idf, prefix):
@@ -183,8 +200,15 @@ def _chunk(look, sids, cids, idf):
 
 
 def compute_features(cands: pd.DataFrame, norm: pd.DataFrame,
-                     step: int = 50_000) -> pd.DataFrame:
-    """Build numeric pair and blocking features in preallocated chunked arrays."""
+                     step: int = 50_000,
+                     with_name_frequency: bool | None = None) -> pd.DataFrame:
+    """Build numeric pair and blocking features in preallocated chunked arrays.
+
+    BER_FEATURE_NAME_FREQUENCY=1 enables the country-relative name counts for
+    an isolated training or prediction run through the unchanged pipeline CLI.
+    """
+    if with_name_frequency is None:
+        with_name_frequency = os.environ.get("BER_FEATURE_NAME_FREQUENCY", "0") == "1"
     lookup_cols = [col for col in ("name_norm", "name_core", "name_compact", "name_phon",
                    "name_alt", "name_raw", "legal_form", "script", "addr_norm",
                    "addr_street", "addr_numbers", "postcode", "state", "places")
@@ -197,6 +221,9 @@ def compute_features(cands: pd.DataFrame, norm: pd.DataFrame,
               if "name_core" in norm else None)
     addr_pop = (norm.loc[norm["src"] != 1, "addr_norm"].value_counts()
                 if "addr_norm" in norm else None)
+    name_counts = (pd.DataFrame({label: _name_counts(norm, col)
+                                 for col, label in (("name_core", "core"), ("name_phon", "phon"))
+                                 if col in norm}) if with_name_frequency else None)
     if cands.empty:
         return cands[["s1_rid", "cand_rid"]].copy()
     buffers = {"s1_rid": cands["s1_rid"].to_numpy(np.int64, copy=False),
@@ -210,6 +237,12 @@ def compute_features(cands: pd.DataFrame, norm: pd.DataFrame,
             part["f_s1_name_popularity"] = pd.Series(_get(look, "name_core", sids)).map(s1_pop).fillna(0).to_numpy(np.float32)
         if addr_pop is not None:
             part["f_cand_addr_popularity"] = pd.Series(_get(look, "addr_norm", cids)).map(addr_pop).fillna(0).to_numpy(np.float32)
+        if name_counts is not None:
+            s1_counts = name_counts.reindex(sids).fillna(0)
+            cand_counts = name_counts.reindex(cids).fillna(0)
+            for label in name_counts:
+                part[f"f_s1_{label}_s1_count"] = s1_counts[label].to_numpy(np.float32)
+                part[f"f_cand_{label}_other_count"] = cand_counts[label].to_numpy(np.float32)
         part["f_cand_src"] = (cids // config.RID_BASE).astype(np.int8)
         for col in (p for p in c if p.startswith("p_")):
             part[f"f_{col}"] = c[col].to_numpy(np.int8)

@@ -39,6 +39,13 @@ LEGAL = {
     "plc": "plc", "pc": "pc", "lp": "lp", "public": "public",
     "sarl": "sarl", "sas": "sas", "sasu": "sasu", "eurl": "eurl", "sa": "sa", "snc": "snc", "sci": "sci",
     "cie": "cie",
+    "ets": "ets",
+    "etablissements": "ets",
+    "compagnie": "cie",
+    "societe": "ste",
+    "ste": "ste",
+    "groupe": "grp",
+    "grp": "grp",
 }
 STOP = {"and", "the", "of", "et"}
 ADDR_ABBR = {
@@ -50,6 +57,8 @@ ADDR_ABBR = {
     # French street types (France is only in test): full word and common abbreviation -> one token
     "rue": "r", "impasse": "imp", "chemin": "ch", "che": "ch", "route": "rte", "allee": "all",
     "quai": "qu", "cours": "crs", "faubourg": "fg", "square": "sq", "residence": "res", "batiment": "bat",
+    "bis": "",
+    "ter": "",
 }
 
 

@@ -38,12 +38,16 @@ def add_labels(feats: pd.DataFrame, gt: pd.DataFrame) -> pd.DataFrame:
 
 
 def _fit(df: pd.DataFrame, cols: list[str], fit_mask: np.ndarray,
-         valid_mask: np.ndarray, rounds: int) -> lgb.Booster:
+         valid_mask: np.ndarray, rounds: int,
+         learning_rate: float | None = None) -> lgb.Booster:
     """Fit one unweighted binary LightGBM with early stopping on held-out rows."""
     train_set = lgb.Dataset(df.loc[fit_mask, cols], label=df.loc[fit_mask, "label"])
     valid_set = lgb.Dataset(df.loc[valid_mask, cols], label=df.loc[valid_mask, "label"],
                             reference=train_set)
-    return lgb.train(PARAMS, train_set, rounds, valid_sets=[valid_set],
+    params = dict(PARAMS)
+    if learning_rate is not None:
+        params["learning_rate"] = learning_rate
+    return lgb.train(params, train_set, rounds, valid_sets=[valid_set],
                      callbacks=[lgb.early_stopping(100), lgb.log_evaluation(200)])
 
 
@@ -92,7 +96,8 @@ def _sibling_scores(cids: np.ndarray, sibling_ids: np.ndarray,
 
 
 def context_features(feats: pd.DataFrame, probabilities: np.ndarray,
-                     norm: pd.DataFrame | None = None) -> pd.DataFrame:
+                     norm: pd.DataFrame | None = None,
+                     with_addr_support: bool = False) -> pd.DataFrame:
     """Compare each pair with competitors of its S1 and candidate record."""
     if len(feats) != len(probabilities):
         raise ValueError("one probability is required per candidate pair")
@@ -123,6 +128,23 @@ def context_features(feats: pd.DataFrame, probabilities: np.ndarray,
         "f_ctx_sibling_name": _sibling_scores(cids, sibling_ids, norm, "name_core"),
         "f_ctx_sibling_addr": _sibling_scores(cids, sibling_ids, norm, "addr_norm"),
     })
+    if with_addr_support and norm is not None and "addr_norm" in norm:
+        address = norm.set_index("rid")["addr_norm"].fillna("").astype(str)
+        codes, unique = pd.factorize(address.to_numpy(), sort=False)
+        empty = np.flatnonzero(unique == "")
+        codes = codes + 1
+        if len(empty):
+            codes[codes == empty[0] + 1] = 0
+        candidate_codes = pd.Series(codes, index=address.index).reindex(cids).fillna(0).to_numpy(np.int32)
+        strong = (probabilities > 0.5).astype(np.int8)
+        groups = pd.DataFrame({"s1": sids, "addr": candidate_codes, "strong": strong})
+        by_address = groups.groupby(["s1", "addr"], sort=False)
+        sibling_count = by_address["strong"].transform("size").to_numpy(np.float32) - 1
+        strong_count = by_address["strong"].transform("sum").to_numpy(np.float32) - strong
+        sibling_count[candidate_codes == 0] = 0
+        strong_count[candidate_codes == 0] = 0
+        context["f_ctx_same_addr_siblings"] = sibling_count
+        context["f_ctx_same_addr_strong"] = strong_count
     context.index = feats.index
     return context
 
@@ -182,8 +204,17 @@ def _calibrate(p: np.ndarray, x: np.ndarray | None,
 
 
 def train(df: pd.DataFrame, rounds: int = 3000,
-          norm: pd.DataFrame | None = None) -> TwoStageModel:
-    """Fit four stage-1 OOF models, context model, and held-out calibrator."""
+          norm: pd.DataFrame | None = None,
+          stage1_learning_rate: float | None = None) -> TwoStageModel:
+    """Fit four stage-1 OOF models, context model, and held-out calibrator.
+
+    BER_STAGE1_LEARNING_RATE permits a stage-one-only rate experiment from the
+    unchanged pipeline CLI; the stage-two rate and public defaults stay fixed.
+    """
+    if stage1_learning_rate is None and "BER_STAGE1_LEARNING_RATE" in os.environ:
+        stage1_learning_rate = float(os.environ["BER_STAGE1_LEARNING_RATE"])
+    if stage1_learning_rate is not None and not 0 < stage1_learning_rate <= 1:
+        raise ValueError("stage1_learning_rate must be in (0, 1]")
     cols = feature_cols(df)
     folds = fold_of(df["s1_rid"].to_numpy())
     labels = df["label"].to_numpy(np.int8)
@@ -194,14 +225,16 @@ def train(df: pd.DataFrame, rounds: int = 3000,
         mask = folds == held
         fit = (~val) & (~mask)
         print(f"stage 1: leave out fold {held} ({mask.sum():,} pairs)")
-        booster = _fit(df, cols, fit, mask, rounds)
+        booster = _fit(df, cols, fit, mask, rounds,
+                       learning_rate=stage1_learning_rate)
         oof[mask] = _predict_booster(booster, df.loc[mask, cols])
         stage1.append(booster)
     oof[val] = 0
     for booster in stage1:
         oof[val] += _predict_booster(booster, df.loc[val, cols]) / len(stage1)
     print("building stage-2 context")
-    context = context_features(df, oof, norm)
+    context = context_features(df, oof, norm,
+                               with_addr_support=os.environ.get("BER_FEATURE_ADDR_CONTEXT", "0") == "1")
     all_cols = cols + list(context.columns)
     stage2_frame = pd.concat([df[cols], context], axis=1)
     stage2_frame["label"] = labels
@@ -258,7 +291,8 @@ def predict(booster: TwoStageModel | lgb.Booster, feats: pd.DataFrame,
         for first in booster.stage1[:n_first]:
             p += _predict_booster(first, feats,
                                   num_iteration=n_rounds or None) / n_first
-        context = context_features(feats, p, norm)
+        context = context_features(feats, p, norm,
+                                   with_addr_support="f_ctx_same_addr_strong" in booster.stage2.feature_name())
         cols = booster.stage2.feature_name()
         p2 = np.empty(len(feats), np.float32)
         for start in range(0, len(feats), PREDICT_CHUNK):

@@ -73,3 +73,28 @@ def test_small_name_edit_and_shifted_house_number():
     assert f.loc[0, "f_name_one_token_edit_1_2"] == 1
     assert f.loc[0, "f_name_first_token_only_diff"] == 1
     assert f.loc[0, "f_num_min_diff"] == 7
+
+
+def test_optional_name_rarity_and_exact_phonetic_match():
+    """Rare S1 names and exact phonetic keys are exposed when requested."""
+    s1, other, cand = 10_000_000_001, 10_000_000_002, 20_000_000_001
+    norm = pd.DataFrame({"rid": [s1, other, cand], "src": [1, 1, 2],
+                         "name_core": ["rare clinic", "common clinic", "rare clinic"],
+                         "name_phon": ["rr klnk", "kmn klnk", "rr klnk"]})
+    cands = pd.DataFrame({"s1_rid": [s1], "cand_rid": [cand]})
+    result = compute_features(cands, norm, with_name_rarity=True)
+    assert result.loc[0, "f_phon_exact"] == 1
+    assert result.loc[0, "f_s1_name_chars"] == len("rare clinic")
+    assert result.loc[0, "f_s1_name_rarity"] > 0
+    assert result.loc[0, "f_s1_phon_rarity"] > 0
+
+
+def test_optional_s1_address_popularity():
+    """A candidate address used by another S1 has a larger S1 count."""
+    s1, other, cand = 10_000_000_001, 10_000_000_002, 20_000_000_001
+    norm = pd.DataFrame({"rid": [s1, other, cand], "src": [1, 1, 2],
+                         "addr_norm": ["53 main road", "53 main road", "53 main road"]})
+    cands = pd.DataFrame({"s1_rid": [s1], "cand_rid": [cand]})
+    result = compute_features(cands, norm, with_addr_context=True)
+    assert result.loc[0, "f_s1_addr_s1_count"] == 2
+    assert result.loc[0, "f_cand_addr_s1_count"] == 2

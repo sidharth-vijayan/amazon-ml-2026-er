@@ -1,6 +1,7 @@
 """Country independent, chunked pair features. CLI: python -m ber.features --split dev."""
 import argparse
 import math
+import os
 import re
 import time
 from collections import Counter
@@ -35,14 +36,21 @@ def _status(a, b):
     return np.where((a == "") | (b == ""), -1, np.where(a == b, 1, 0)).astype(np.int8)
 
 
-def _idf(norm):
+def _idf(norm, col=None):
     """Count each S1 name word once per record to get split-level IDF."""
-    col = "name_core" if "name_core" in norm else "name_norm"
+    col = col or ("name_core" if "name_core" in norm else "name_norm")
     if col not in norm:
         return {}
     names = norm.loc[norm["src"] == 1, col].fillna("").astype(str)
     counts = Counter(w for name in names for w in set(name.split()))
     return {w: math.log1p((len(names) + 1) / (n + 1)) for w, n in counts.items()}
+
+
+def _rarity(names, idf):
+    """Mean S1 inverse-document-frequency of each record's distinct name words."""
+    return np.fromiter((sum(idf.get(w, 0.0) for w in set(name.split())) /
+                        max(len(set(name.split())), 1) for name in names),
+                       dtype=np.float32, count=len(names))
 
 
 def _sets(a, b, idf, prefix):
@@ -115,7 +123,7 @@ def _one_token_small_edit(a, b):
                        dtype=np.int8, count=len(a))
 
 
-def _chunk(look, sids, cids, idf):
+def _chunk(look, sids, cids, idf, phon_idf=None, with_name_rarity=False):
     """Calculate all available text features for one aligned pair chunk."""
     out = {}
     for col in ("name_norm", "name_core", "name_compact", "name_phon"):   # name_phon: script-independent key
@@ -148,6 +156,14 @@ def _chunk(look, sids, cids, idf):
             dtype=np.float32, count=len(a))
         out["f_name_first_token_only_diff"] = _first_token_only(a, b)
         out["f_name_one_token_edit_1_2"] = _one_token_small_edit(a, b)
+        if with_name_rarity:
+            out["f_s1_name_rarity"] = _rarity(a, idf)
+            out["f_s1_name_chars"] = la
+            out["f_cand_name_chars"] = lb
+    if with_name_rarity and "name_phon" in look:
+        a, b = _get(look, "name_phon", sids), _get(look, "name_phon", cids)
+        out["f_phon_exact"] = ((a != "") & (b != "") & (a == b)).astype(np.int8)
+        out["f_s1_phon_rarity"] = _rarity(a, phon_idf or {})
     if "legal_form" in look:
         out["f_legal_status"] = _status(_get(look, "legal_form", sids),
                                          _get(look, "legal_form", cids))
@@ -183,8 +199,18 @@ def _chunk(look, sids, cids, idf):
 
 
 def compute_features(cands: pd.DataFrame, norm: pd.DataFrame,
-                     step: int = 50_000) -> pd.DataFrame:
-    """Build numeric pair and blocking features in preallocated chunked arrays."""
+                     step: int = 50_000,
+                     with_name_rarity: bool | None = None,
+                     with_addr_context: bool | None = None) -> pd.DataFrame:
+    """Build numeric pair and blocking features in preallocated chunked arrays.
+
+    BER_FEATURE_NAME_RARITY enables the optional name-rarity experiment from
+    the unchanged pipeline CLI.
+    """
+    if with_name_rarity is None:
+        with_name_rarity = os.environ.get("BER_FEATURE_NAME_RARITY", "0") == "1"
+    if with_addr_context is None:
+        with_addr_context = os.environ.get("BER_FEATURE_ADDR_CONTEXT", "0") == "1"
     lookup_cols = [col for col in ("name_norm", "name_core", "name_compact", "name_phon",
                    "name_alt", "name_raw", "legal_form", "script", "addr_norm",
                    "addr_street", "addr_numbers", "postcode", "state", "places")
@@ -193,10 +219,14 @@ def compute_features(cands: pd.DataFrame, norm: pd.DataFrame,
     if not look.index.is_unique:
         raise ValueError("norm contains duplicate rid values")
     idf = _idf(norm)
+    phon_idf = _idf(norm, "name_phon") if with_name_rarity else None
     s1_pop = (norm.loc[norm["src"] == 1, "name_core"].value_counts()
               if "name_core" in norm else None)
     addr_pop = (norm.loc[norm["src"] != 1, "addr_norm"].value_counts()
                 if "addr_norm" in norm else None)
+    s1_addr_pop = (norm.loc[(norm["src"] == 1) & norm["addr_norm"].ne(""),
+                            "addr_norm"].value_counts()
+                   if with_addr_context and "addr_norm" in norm else None)
     if cands.empty:
         return cands[["s1_rid", "cand_rid"]].copy()
     buffers = {"s1_rid": cands["s1_rid"].to_numpy(np.int64, copy=False),
@@ -205,11 +235,14 @@ def compute_features(cands: pd.DataFrame, norm: pd.DataFrame,
         c = cands.iloc[start:start + step]
         sids = c["s1_rid"].to_numpy(np.int64)
         cids = c["cand_rid"].to_numpy(np.int64)
-        part = _chunk(look, sids, cids, idf)
+        part = _chunk(look, sids, cids, idf, phon_idf, with_name_rarity)
         if s1_pop is not None:
             part["f_s1_name_popularity"] = pd.Series(_get(look, "name_core", sids)).map(s1_pop).fillna(0).to_numpy(np.float32)
         if addr_pop is not None:
             part["f_cand_addr_popularity"] = pd.Series(_get(look, "addr_norm", cids)).map(addr_pop).fillna(0).to_numpy(np.float32)
+        if s1_addr_pop is not None:
+            part["f_s1_addr_s1_count"] = pd.Series(_get(look, "addr_norm", sids)).map(s1_addr_pop).fillna(0).to_numpy(np.float32)
+            part["f_cand_addr_s1_count"] = pd.Series(_get(look, "addr_norm", cids)).map(s1_addr_pop).fillna(0).to_numpy(np.float32)
         part["f_cand_src"] = (cids // config.RID_BASE).astype(np.int8)
         for col in (p for p in c if p.startswith("p_")):
             part[f"f_{col}"] = c[col].to_numpy(np.int8)

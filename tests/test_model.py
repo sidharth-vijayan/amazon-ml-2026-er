@@ -24,6 +24,19 @@ def test_context_competition_and_sibling_support():
     assert ctx.loc[0, "f_ctx_sibling_addr"] == 100
 
 
+def test_same_address_context_counts_other_strong_candidates():
+    """Only other scored records at a nonempty address support the pair."""
+    s1, a, b, c = 10_000_000_001, 20_000_000_001, 20_000_000_002, 20_000_000_003
+    feats = pd.DataFrame({"s1_rid": [s1] * 3, "cand_rid": [a, b, c]})
+    norm = pd.DataFrame({"rid": [a, b, c],
+                         "addr_norm": ["53 main road", "53 main road", ""],
+                         "name_core": ["a", "b", "c"]})
+    ctx = context_features(feats, np.array([0.9, 0.7, 0.99], np.float32),
+                           norm, with_addr_support=True)
+    assert ctx["f_ctx_same_addr_siblings"].tolist() == [1, 1, 0]
+    assert ctx["f_ctx_same_addr_strong"].tolist() == [1, 1, 0]
+
+
 def test_calibration_bins():
     """Twenty bins retain the observed and predicted rates for nonempty bins."""
     bins = calibration_bins(np.array([0.01, 0.02, 0.99], np.float32),

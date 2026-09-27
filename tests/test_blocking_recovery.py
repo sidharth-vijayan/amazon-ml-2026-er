@@ -119,3 +119,26 @@ def test_inline_pruning_matches_post_hoc_selection(monkeypatch):
     monkeypatch.setenv("BER_PRUNER_INLINE_KEEP", "1000")
     inline = blocking.generate_candidates(norm, s1_chunk=9)[key].sort_values(key).reset_index(drop=True)
     pd.testing.assert_frame_equal(post, inline)
+
+
+def test_two_hop_adds_record_linked_through_a_candidate():
+    """A record that shares only an address with the S1's best candidate becomes a p_two_hop candidate."""
+    from ber.blocking import PASSES, expand_two_hop
+    norm = pd.DataFrame({
+        "rid": [10000000001, 20000000001, 30000000001, 30000000002, 20000000002],
+        "src": [1, 2, 3, 3, 2],
+        "country": ["US"] * 5,
+        "name_norm": ["acme tools", "acme tools", "dovacira", "zorblax", "acme tools inc"],
+        "name_core": ["acme tools", "acme tools", "dovacira", "zorblax", "acme tools"],
+        "name_phon": ["akm tls", "akm tls", "dbkr", "jrblks", "akm tls"],
+        "addr_norm": ["12 main st", "12 main st", "12 main st", "9 oak ave", "12 main st"],
+        "script": ["LATIN"] * 5,
+    })
+    cands = pd.DataFrame({"s1_rid": [10000000001, 10000000001], "cand_rid": [20000000001, 20000000002],
+                          **{p: [1, 1] for p in PASSES}, "block_score": [100.0, 90.0]})
+    out = expand_two_hop(cands, norm)
+    new = out[out["p_two_hop"] == 1]
+    assert new["cand_rid"].tolist() == [30000000001]           # linked through the shared address
+    assert len(out) == 3 and out[["s1_rid", "cand_rid"]].duplicated().sum() == 0
+    assert (new[PASSES] == 0).all().all() and new["block_score"].iloc[0] > 0
+    assert expand_two_hop(cands, norm, per_s1=0)["p_two_hop"].sum() == 0

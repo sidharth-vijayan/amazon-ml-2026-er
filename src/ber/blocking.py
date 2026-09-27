@@ -196,6 +196,10 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
                                        int(os.environ.get("BER_PRUNER_M", "3")))
         seconds = time.perf_counter() - started
         print(f"stage-0 prune: {before:,} -> {len(candidates):,} pairs in {seconds:.1f}s")
+    if os.environ.get("BER_TWO_HOP", "") == "1":
+        before = len(candidates)
+        candidates = expand_two_hop(candidates, norm)
+        print(f"two-hop: {before:,} -> {len(candidates):,} pairs")
     return candidates
 
 
@@ -271,6 +275,74 @@ def _prune_chunk(part: pd.DataFrame, df: pd.DataFrame, booster, keep: int) -> pd
     return part[rank.to_numpy() <= keep].reset_index(drop=True)
 
 
+def _cheap_score(a: pd.DataFrame, b: pd.DataFrame) -> np.ndarray:
+    """block_score of row-aligned S1 rows a and candidate rows b (name_norm, addr_norm, script, phon_c)."""
+    name = process.cpdist(a["name_norm"].tolist(), b["name_norm"].tolist(), scorer=fuzz.token_set_ratio, workers=-1)
+    addr = process.cpdist(a["addr_norm"].tolist(), b["addr_norm"].tolist(), scorer=fuzz.token_set_ratio, workers=-1)
+    pa, pb = a["phon_c"].tolist(), b["phon_c"].tolist()
+    phon = process.cpdist(pa, pb, scorer=fuzz.ratio, workers=-1)
+    phon[(np.array(pa) == "") | (np.array(pb) == "")] = 0
+    cross_script = a["script"].to_numpy() != b["script"].to_numpy()
+    return np.where(cross_script, np.maximum(addr, 0.6 * phon + 0.4 * addr), 0.6 * np.maximum(name, phon) + 0.4 * addr)
+
+
+def _hashed_keys(df: pd.DataFrame, cols: tuple) -> pd.DataFrame:
+    """(rid, key) rows: each column's non-empty values hashed to int64, one key space per column."""
+    out = []
+    for i, col in enumerate(cols):
+        ok = (df[col] != "").to_numpy()
+        h = pd.util.hash_array(df[col].to_numpy()[ok].astype(object)).astype(np.int64) ^ np.int64(i)
+        out.append(pd.DataFrame({"rid": df["rid"].to_numpy()[ok], "key": h}))
+    return pd.concat(out, ignore_index=True)
+
+
+def expand_two_hop(cands: pd.DataFrame, norm: pd.DataFrame, n_anchor: int = 2, max_block: int = 20,
+                   per_s1: int = 5, chunk: int = 500_000,
+                   keys: tuple = ("name_core", "name_phon", "addr_norm")) -> pd.DataFrame:
+    """Add second-hop candidates: S2/S3 records sharing an exact key with one of an S1's best candidates.
+
+    One entity usually has several near-duplicate records in S2/S3. On full-train fold 0, 96% of the true
+    pairs that blocking missed had a sibling (another true match of the same S1) among the candidates, and
+    about a third share an exact name_core, phonetic key or address with it, while their own name or
+    address has drifted too far from the S1 (e.g. an empty address plus a reworded name). Anchors are each
+    S1's top n_anchor candidates by block_score; key blocks with more than max_block S2/S3 records are
+    skipped; each S1 gets at most per_s1 new pairs (most shared keys first), flagged p_two_hop = 1 and
+    scored with the same cheap block_score as every other pair.
+    """
+    cands = cands.assign(p_two_hop=np.int8(0))
+    if cands.empty:
+        return cands
+    top = cands.sort_values(["s1_rid", "block_score"], ascending=[True, False], kind="stable")
+    anchors = top.groupby("s1_rid", sort=False).head(n_anchor)[["s1_rid", "cand_rid"]]
+    country = norm.set_index("rid")["country"].astype(str)
+    anchor_country = country.reindex(anchors["s1_rid"].to_numpy()).to_numpy()
+    new = []
+    for c in sorted(set(anchor_country)):
+        oth = norm[(norm["src"] != 1).to_numpy() & (norm["country"].astype(str) == c).to_numpy()]
+        k = _rare(_hashed_keys(oth, keys), max_block)
+        a = anchors[anchor_country == c]
+        for i in range(0, len(a), chunk):
+            m = a.iloc[i:i + chunk].merge(k.rename(columns={"rid": "cand_rid"}), on="cand_rid")
+            m = m.merge(k.rename(columns={"rid": "new_rid"}), on="key")
+            m = m[m["new_rid"] != m["cand_rid"]]
+            new.append(m.groupby(["s1_rid", "new_rid"], sort=False).size().rename("n").reset_index())
+    new = pd.concat(new, ignore_index=True).rename(columns={"new_rid": "cand_rid"}) if new else None
+    if new is None or new.empty:
+        return cands
+    new = new.groupby(["s1_rid", "cand_rid"], as_index=False)["n"].sum()      # anchors split across chunks
+    new = new.merge(cands[["s1_rid", "cand_rid"]].assign(have=True), on=["s1_rid", "cand_rid"], how="left")
+    new = new[new["have"].isna()].sort_values(["s1_rid", "n"], ascending=[True, False], kind="stable")
+    new = new.groupby("s1_rid", sort=False).head(per_s1)
+    add = pd.DataFrame({"s1_rid": new["s1_rid"].to_numpy(np.int64), "cand_rid": new["cand_rid"].to_numpy(np.int64)})
+    for col in cands.columns:
+        if col.startswith("p_"):
+            add[col] = np.int8(col == "p_two_hop")
+    look = norm.set_index("rid")[["name_norm", "addr_norm", "script", "name_phon"]]
+    look = look.assign(script=look["script"].astype(str), phon_c=look["name_phon"].str.replace(" ", "", regex=False))
+    add["block_score"] = _cheap_score(look.loc[add["s1_rid"]], look.loc[add["cand_rid"]]).astype(cands["block_score"].dtype)
+    return pd.concat([cands, add[cands.columns]], ignore_index=True)
+
+
 def _score_and_cap(passes: dict, look: pd.DataFrame, top_k: int, step: int) -> pd.DataFrame:
     """Union the pass pairs, score each with 0.6 * name + 0.4 * address token_set_ratio, keep top_k per S1.
 
@@ -282,18 +354,8 @@ def _score_and_cap(passes: dict, look: pd.DataFrame, top_k: int, step: int) -> p
     allp = pd.concat([p.assign(**{name: np.int8(1)}) for name, p in passes.items()], ignore_index=True)
     allp = allp.groupby(["s1_rid", "cand_rid"], as_index=False)[PASSES].max().fillna(0)
     allp[PASSES] = allp[PASSES].astype(np.int8)
-    scores = []
-    for i in range(0, len(allp), step):
-        part = allp.iloc[i:i + step]
-        a, b = look.loc[part["s1_rid"]], look.loc[part["cand_rid"]]
-        name = process.cpdist(a["name_norm"].tolist(), b["name_norm"].tolist(), scorer=fuzz.token_set_ratio, workers=-1)
-        addr = process.cpdist(a["addr_norm"].tolist(), b["addr_norm"].tolist(), scorer=fuzz.token_set_ratio, workers=-1)
-        pa, pb = a["phon_c"].tolist(), b["phon_c"].tolist()
-        phon = process.cpdist(pa, pb, scorer=fuzz.ratio, workers=-1)
-        phon[(np.array(pa) == "") | (np.array(pb) == "")] = 0
-        cross_script = a["script"].to_numpy() != b["script"].to_numpy()
-        scores.append(np.where(cross_script, np.maximum(addr, 0.6 * phon + 0.4 * addr),
-                               0.6 * np.maximum(name, phon) + 0.4 * addr))
+    scores = [_cheap_score(look.loc[part["s1_rid"]], look.loc[part["cand_rid"]])
+              for part in (allp.iloc[i:i + step] for i in range(0, len(allp), step))]
     allp["block_score"] = np.concatenate(scores) if scores else np.array([], dtype=float)
     allp = allp.sort_values(["s1_rid", "block_score"], ascending=[True, False])
     return allp.groupby("s1_rid").head(top_k).reset_index(drop=True)
@@ -302,8 +364,19 @@ def _score_and_cap(passes: dict, look: pd.DataFrame, top_k: int, step: int) -> p
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", required=True)
+    ap.add_argument("--two-hop-only", action="store_true",
+                    help="add second-hop pairs to the cached candidates (the input is kept as {split}_candidates_base)")
     a = ap.parse_args()
-    c = generate_candidates(load(a.split, "norm"))
+    if a.two_hop_only:
+        base = config.interim(a.split, "candidates_base")
+        if not base.exists():
+            os.replace(config.interim(a.split, "candidates"), base)
+        t0 = time.perf_counter()
+        c = expand_two_hop(pd.read_parquet(base), load(a.split, "norm"))
+        print(f"two-hop: {len(pd.read_parquet(base, columns=['s1_rid'])):,} -> {len(c):,} pairs "
+              f"in {time.perf_counter() - t0:.0f}s")
+    else:
+        c = generate_candidates(load(a.split, "norm"))
     c.to_parquet(config.interim(a.split, "candidates"), index=False)
     print(f"{a.split}_candidates: {len(c):,} pairs")
     if config.interim(a.split, "gt").exists():          # any labelled split: dev, mid, train

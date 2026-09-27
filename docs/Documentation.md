@@ -181,7 +181,8 @@ missed by the passes. Letting the pruner rank long lists was the single largest 
   prefix and suffix convolutions, and F0.5 = 1.25·TP / (k + 0.25·G) is averaged over both. Our first version
   sampled 256 outcomes and scored 0.97437 or 0.97439 depending on the seed. The exact version scored 0.97440
   and runs six times faster (5 s for the validation fold).
-- On validation this beat every fixed threshold we tried (0.974 against 0.968 for the best threshold).
+- On validation this beat every fixed threshold we tried (0.97440 against 0.97389 for the best one, 0.6; see
+  appendix B.1).
   Adding a one-to-one step first (each S2/S3 record keeps only its most probable S1) scored the same, because
   the context features already carry that competition.
 
@@ -239,4 +240,36 @@ real data density before trusting any number.
 
 ### B. Additional Results
 
-{{EXTRA_TABLES}}
+**B.1 Decision rules** (runA model, validation fold 0, 443k S1 entities):
+
+| Decision | F0.5 | Micro precision | Micro recall | Singletons |
+|---|---|---|---|---|
+| threshold 0.3 | 0.96803 | 0.9826 | 0.9489 | 0.9562 |
+| threshold 0.5 | 0.97349 | 0.9921 | 0.9428 | 0.9746 |
+| threshold 0.6 | 0.97389 | 0.9933 | 0.9414 | 0.9782 |
+| one-to-one + threshold 0.6 | 0.97389 | 0.9933 | 0.9414 | 0.9782 |
+| expected F0.5, 256 samples | 0.97437 | 0.9955 | 0.9367 | 0.9724 |
+| one-to-one + expected F0.5, 256 samples | 0.97436 | 0.9955 | 0.9367 | 0.9726 |
+| expected F0.5, exact | 0.97440 | 0.9955 | 0.9367 | - |
+
+**B.2 Stage-1 probability as the last candidate filter** (full_v5 model, validation fold 0):
+
+| Keep pairs with stage-1 p ≥ | Candidates / S1 | Pair recall | F0.5 |
+|---|---|---|---|
+| 0 (all) | 7.90 | 0.9542 | 0.97424 |
+| 0.001 | 4.52 | 0.9541 | 0.97427 |
+| 0.01 (used) | 3.82 | 0.9538 | 0.97424 |
+| 0.03 | 3.61 | 0.9531 | 0.97427 |
+
+**B.3 Averaging two models' logits** (runA and full_v5, same candidate pairs, exact expected F0.5):
+
+| Weight of runA | 0 | 0.3 | 0.5 | 0.6 | 0.7 | 1 |
+|---|---|---|---|---|---|---|
+| F0.5 | 0.97425 | 0.97439 | 0.97447 | 0.97448 | 0.97446 | 0.97440 |
+
+**B.4 Where the leaderboard gap comes from.** Validation reweighted to the test country mix gave 0.972, the
+leaderboard 0.9611. We submitted the same run with every French S1 left empty (score 0.830). With 15.0% French
+S1 entities, of which about 5.5% are true singletons, this puts France at about 0.93 and India + US at about
+0.966. A second probe changed only the French normalisation (French legal words, "bis"/"ter" house numbers)
+and scored 0.960, so it was reverted. Removing 19% of each S1's true records on validation, to mimic test
+records whose S1 is absent, cost only 0.0014, so missing S1s explain little of the gap.

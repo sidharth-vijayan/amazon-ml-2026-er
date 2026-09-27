@@ -108,24 +108,34 @@ become <code>bst anftk</code>. Country is an open label: French knowledge lives 
 → [[LB_FINAL]] (final). A probe with every French S1 left empty scored 0.830, which puts France at about 0.93
 and India + US at about 0.966.</p>
 
-<h2>6. Where the remaining errors are</h2>
-<ul>
-  <li>For full_v5, blocking cost 0.0155 of F0.5 and matching 0.0103 (0.0056 from rejected true matches, 0.0031
-    from extra false matches, 0.0017 from false matches on S1s with no true match).</li>
-  <li>Of the true pairs the model saw but rejected, 37% had an empty address on one side (2% among accepted
-    ones), with a median probability of 0.42: a name-only decision on a common name. False matches were mostly
-    confident (median probability 0.90): generated near-copies that differ only in the house number.</li>
-  <li>The largest group of blocking misses is empty-address records whose name is shared by 15–27 S1s. The
-    two-hop twins recover the ones that have a same-source copy with an address; the rest need a blocking score
-    that does not reward an empty address, which is our next step.</li>
-</ul>
+<h2>6. Experiments</h2>
+<table>
+  <tr><th>Change (validation fold 0 unless noted)</th><th>Effect</th><th>Kept?</th></tr>
+  <tr><td>Blocking tuned on the 10% dev sample, then measured on full train</td><td>recall 0.77 → 0.62</td><td>lesson: full density only</td></tr>
+  <tr><td>Indic transliteration + phonetic key, rarest-word address anchors</td><td>mid-pack recall 0.936 → 0.951</td><td>yes</td></tr>
+  <tr><td>Per-S1 cap raised 25 → 100 → 250, ranked by the in-loop pruner</td><td>recall 0.951 → 0.968 (mid pack); 0.954 → 0.959 (full)</td><td>yes</td></tr>
+  <tr><td>Stage-1 learning rate 0.05 → 0.08 (loss still falling at 3,000 rounds)</td><td>F0.5 0.97424 → 0.97437</td><td>yes</td></tr>
+  <tr><td>Expected-F0.5 decision instead of a fixed threshold; one-to-one step first</td><td>0.97389 → 0.97437; one-to-one ±0.00001</td><td>EF yes, 1-to-1 no</td></tr>
+  <tr><td>Exact expected F0.5 instead of 256 samples</td><td>0.97437 → 0.97440, 6× faster</td><td>yes</td></tr>
+  <tr><td>Stage-1 probability ≥ 0.01 as the last candidate filter</td><td>7.9 → 3.8 candidates / S1, same F0.5</td><td>yes</td></tr>
+  <tr><td>Averaging the logits of two two-stage models</td><td>0.97440 → 0.97447</td><td>yes</td></tr>
+  <tr><td>French legal words and "bis/ter" numbers in normalisation (leaderboard)</td><td>0.9611 → 0.960</td><td>no</td></tr>
+  [[EXTRA_EXPERIMENT_ROWS]]
+</table>
+<p>Where the error is (full_v5): blocking cost 0.0155 of F0.5 and matching 0.0103. Of the true pairs the model
+rejected, 37% had an empty address on one side (2% among accepted ones). False matches were mostly confident
+(median probability 0.90): generated near-copies that differ only in the house number.</p>
 
-<h2>7. Engineering</h2>
-<p>Python, pandas/pyarrow, rapidfuzz, scikit-learn, sparse_dot_topn and LightGBM (all MIT/BSD/Apache), no
-external data and no pretrained models. Everything ran on one 20-core, 24 GB laptop: test blocking 95 min
-(peak 13 GB), features and prediction about 50 min. Each stage caches Parquet files, logs its time and memory,
-and runs from the command line; <code>scripts/run_final.sh</code> reproduces the submission from raw data, and
-<code>tests/</code> checks the metric, the exact expected-F0.5 against brute force, blocking and the model.</p>
+<h2>7. Conclusion</h2>
+<p>At this scale, entity resolution is decided in candidate generation. The matcher kept about 98% of the
+true pairs it was shown at 99.5% precision from early on; nearly every later gain came from putting more true
+pairs in front of it without growing the candidate set, and from measuring at real data density. The largest
+remaining loss is empty-address records whose name is shared by 15–27 S1 entities. The two-hop twins recover
+those with a same-source copy; the next step is a blocking score that does not reward an empty address.</p>
+<p style="color:#555d66">Engineering: Python, pandas/pyarrow, rapidfuzz, scikit-learn, sparse_dot_topn and LightGBM (all
+MIT/BSD/Apache); no external data and no pretrained models. One 20-core, 24 GB laptop: test blocking 95 min
+(peak 13 GB). Every function is documented, each stage runs from the command line and logs time and memory,
+and <code>scripts/run_final.sh</code> reproduces the submission from raw data.</p>
 
 </body>
 </html>

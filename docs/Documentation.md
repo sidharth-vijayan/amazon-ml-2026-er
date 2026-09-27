@@ -224,8 +224,8 @@ The same breakdown for full_v5 (v5 blocking, whole validation fold):
 
 ## 6. Conclusion
 
-Entity resolution at this scale is decided in candidate generation. Our matcher kept about 97.5% of the true
-pairs it was shown at 99.4% precision from early on, and almost every later gain came from getting more true
+Entity resolution at this scale is decided in candidate generation. Our matcher kept about 98% of the true
+pairs it was shown at 99.5% precision from early on, and almost every later gain came from getting more true
 pairs in front of it without growing the candidate set. We did that with script-independent name keys,
 rarity-aware address anchors and a learned pruner. The main lesson was methodological: measure blocking at the
 real data density before trusting any number.

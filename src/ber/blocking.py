@@ -306,15 +306,23 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", required=True)
     ap.add_argument("--reselect", nargs=3, metavar=("PRESELECT", "K", "M"),
-                    help="re-cut saved BER_PRESELECT_OUT pairs to top-K per S1 / top-M per record, no re-blocking")
+                    help="re-cut saved BER_PRESELECT_OUT pairs (comma-separated files, e.g. one per country) "
+                         "to top-K per S1 / top-M per record, without re-blocking")
+    ap.add_argument("--country", help="block one country label only; records never match across countries, so "
+                                      "per-country runs on different machines give the same pairs as one run. "
+                                      "Writes {split}_candidates_<country> and {split}_candidates_pre_<country>")
     a = ap.parse_args()
     if a.reselect:
         from .pruner import select_candidates
-        pre = pd.read_parquet(a.reselect[0])
+        pre = pd.concat([pd.read_parquet(f) for f in a.reselect[0].split(",")], ignore_index=True)
         c = select_candidates(pre, pre.pop("prune_score").to_numpy(), int(a.reselect[1]), int(a.reselect[2]))
     else:
-        c = generate_candidates(load(a.split, "norm"))
-    c.to_parquet(config.interim(a.split, "candidates"), index=False)
+        norm = load(a.split, "norm")
+        if a.country:
+            norm = norm[norm["country"].astype(str) == a.country]
+            os.environ.setdefault("BER_PRESELECT_OUT", str(config.interim(a.split, f"candidates_pre_{a.country}")))
+        c = generate_candidates(norm)
+    c.to_parquet(config.interim(a.split, "candidates" + (f"_{a.country}" if a.country else "")), index=False)
     print(f"{a.split}_candidates: {len(c):,} pairs")
     if config.interim(a.split, "gt").exists():          # any labelled split: dev, mid, train
         from .evaluate import blocking_report

@@ -262,13 +262,21 @@ def train(df: pd.DataFrame, rounds: int = 3000,
 def predict(booster: TwoStageModel | lgb.Booster, feats: pd.DataFrame,
             norm: pd.DataFrame | None = None,
             stage1_models: int | None = None,
-            stage1_iterations: int | None = None) -> pd.DataFrame:
+            stage1_iterations: int | None = None,
+            cand_trim: float | None = None) -> pd.DataFrame:
     """Predict calibrated pair probabilities with every stage-one tree (as in training).
 
     Stage 2 was trained on context built from all stage-one trees, so capping them at test time
     shifts its inputs: on full_v3 validation a 500-tree cap scored 0.9513 vs 0.9540 with all trees.
     BER_STAGE1_ITERATIONS=N caps the trees only when speed matters more (0 = all).
+
+    cand_trim (BER_CAND_TRIM, default 0 = off) makes stage 1 the last candidate filter: pairs whose
+    stage-1 probability is below it are dropped before the stage-2 context is built, and only the
+    remaining pairs are returned (they are the candidate set). On full_v5 validation a trim of 0.001
+    cut 7.9 -> 4.5 candidates per S1 with no F0.5 change (0.97424 -> 0.97427): the removed pairs
+    only ever lower a competitor's second-best score, which stage 2 barely uses.
     """
+    trim = cand_trim if cand_trim is not None else float(os.environ.get("BER_CAND_TRIM", "0"))
     if isinstance(booster, lgb.Booster):
         p = _predict_booster(booster, feats)
     else:
@@ -282,6 +290,10 @@ def predict(booster: TwoStageModel | lgb.Booster, feats: pd.DataFrame,
         for first in booster.stage1[:n_first]:
             p += _predict_booster(first, feats,
                                   num_iteration=n_rounds or None) / n_first
+        if trim > 0:
+            keep = p >= trim
+            print(f"candidate trim at stage-1 p >= {trim:g}: {len(p):,} -> {keep.sum():,} pairs")
+            feats, p = feats[keep].reset_index(drop=True), p[keep]
         context = context_features(feats, p, norm)
         cols = booster.stage2.feature_name()
         p2 = np.empty(len(feats), np.float32)

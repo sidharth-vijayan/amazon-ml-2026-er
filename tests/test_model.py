@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 
-from ber.model import _predict_booster, calibration_bins, context_features, orphan_keep, train
+from ber.model import _predict_booster, calibration_bins, context_features, orphan_keep, predict, train
 from scripts.error_analysis import worst_errors
 
 
@@ -90,3 +90,20 @@ def test_orphan_drop_removes_whole_s1_entities_from_stage_two(monkeypatch):
     scored = model.validation_scores["s1_rid"]
     assert len(scored) and not scored.isin(gone).any()
     assert (scored.value_counts() == 3).all()
+
+
+def test_cand_trim_returns_only_pairs_passing_stage_one():
+    """With cand_trim, predict returns just the pairs whose stage-1 mean probability reaches the trim."""
+    rng = np.random.default_rng(1)
+    s1 = np.repeat(10_000_000_000 + np.arange(2000), 3)
+    label = np.tile([1, 0, 0], 2000).astype(np.int8)
+    df = pd.DataFrame({"s1_rid": s1, "cand_rid": 20_000_000_000 + np.arange(len(s1)),
+                       "f_x": label + rng.normal(0, 0.3, len(s1)), "label": label})
+    model = train(df, rounds=20)
+    feats = df.drop(columns="label")
+    full = predict(model, feats, cand_trim=0)
+    p1 = np.mean([b.predict(feats[["f_x"]]) for b in model.stage1], axis=0)
+    trimmed = predict(model, feats, cand_trim=0.5)
+    assert len(full) == len(feats)
+    assert len(trimmed) == int((p1 >= 0.5).sum()) < len(feats)
+    assert set(trimmed["cand_rid"]) == set(feats.loc[p1 >= 0.5, "cand_rid"])

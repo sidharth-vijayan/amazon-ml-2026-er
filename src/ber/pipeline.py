@@ -134,7 +134,8 @@ def run_predict(split: str, tag: str, recipe: str, redo: set) -> None:
     matches = decide.apply(scores, recipe)
     STAGE_LOG["predict+decide"] = {"sec": round(time.time() - t), "rss_gb": _rss_gb(), "peak_gb": _peak_gb(), "rows": len(scores)}
     out = config.OUTPUT / f"{split}_{tag}"
-    write_submission(norm[["rid", "entity_id", "src"]], matches, cands, out)
+    # the scored pairs are the candidate set (fewer than `cands` when BER_CAND_TRIM filters at stage 1)
+    write_submission(norm[["rid", "entity_id", "src"]], matches, scores[["s1_rid", "cand_rid"]], out)
     print(f"recipe {recipe}: {len(matches):,} matched pairs")
     if split == "test":
         print("validator:", "PASS" if run_validator(out) else "FAILED or not run")

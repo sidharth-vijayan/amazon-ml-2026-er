@@ -92,8 +92,13 @@ def _sibling_scores(cids: np.ndarray, sibling_ids: np.ndarray,
 
 
 def context_features(feats: pd.DataFrame, probabilities: np.ndarray,
-                     norm: pd.DataFrame | None = None) -> pd.DataFrame:
-    """Compare each pair with competitors of its S1 and candidate record."""
+                     norm: pd.DataFrame | None = None,
+                     with_sibling_confidence: bool = False) -> pd.DataFrame:
+    """Compare each pair with competitors of its S1 and candidate record.
+
+    Optional confidence features expose the stage-1 probability and the
+    strongest other candidate's probability to the stage-2 model.
+    """
     if len(feats) != len(probabilities):
         raise ValueError("one probability is required per candidate pair")
     p = pd.Series(np.asarray(probabilities, np.float32))
@@ -123,6 +128,13 @@ def context_features(feats: pd.DataFrame, probabilities: np.ndarray,
         "f_ctx_sibling_name": _sibling_scores(cids, sibling_ids, norm, "name_core"),
         "f_ctx_sibling_addr": _sibling_scores(cids, sibling_ids, norm, "addr_norm"),
     })
+    if with_sibling_confidence:
+        s_second = p.where(s_rank == 2).groupby(sids, sort=False).transform("max").fillna(0)
+        sibling_prob = np.where(s_rank == 1, s_second.to_numpy(np.float32), s_best)
+        context["f_ctx_stage1_prob"] = np.asarray(probabilities, np.float32)
+        context["f_ctx_sibling_prob"] = sibling_prob.astype(np.float32)
+        context["f_ctx_confident_name_support"] = np.where(
+            sibling_prob >= 0.8, context["f_ctx_sibling_name"], 0).astype(np.float32)
     context.index = feats.index
     return context
 
@@ -206,7 +218,8 @@ def train(df: pd.DataFrame, rounds: int = 3000,
     for booster in stage1:
         oof[val] += _predict_booster(booster, df.loc[val, cols]) / len(stage1)
     print("building stage-2 context")
-    context = context_features(df, oof, norm)
+    context = context_features(df, oof, norm,
+                               with_sibling_confidence=os.environ.get("BER_CTX_SIBLING_CONFIDENCE", "0") == "1")
     all_cols = cols + list(context.columns)
     stage2_frame = pd.concat([df[cols], context], axis=1)
     stage2_frame["label"] = labels
@@ -264,7 +277,8 @@ def predict(booster: TwoStageModel | lgb.Booster, feats: pd.DataFrame,
         for first in booster.stage1[:n_first]:
             p += _predict_booster(first, feats,
                                   num_iteration=n_rounds or None) / n_first
-        context = context_features(feats, p, norm)
+        context = context_features(feats, p, norm,
+                                   with_sibling_confidence="f_ctx_sibling_prob" in booster.stage2.feature_name())
         cols = booster.stage2.feature_name()
         p2 = np.empty(len(feats), np.float32)
         for start in range(0, len(feats), PREDICT_CHUNK):

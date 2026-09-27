@@ -24,6 +24,22 @@ def test_context_competition_and_sibling_support():
     assert ctx.loc[0, "f_ctx_sibling_addr"] == 100
 
 
+def test_confident_sibling_context_for_name_only_pairs():
+    """Stage 2 sees both pair confidence and another similar, confident record."""
+    s1, a, b, c = 10_000_000_001, 20_000_000_001, 20_000_000_002, 20_000_000_003
+    feats = pd.DataFrame({"s1_rid": [s1] * 3, "cand_rid": [a, b, c]})
+    norm = pd.DataFrame({"rid": [a, b, c],
+                         "name_core": ["alpha bakery", "alpha bakery", "other shop"],
+                         "addr_norm": ["53 main rd", "", ""]})
+    p = np.array([0.95, 0.45, 0.2], np.float32)
+    ctx = context_features(feats, p, norm, with_sibling_confidence=True)
+    assert np.allclose(ctx["f_ctx_stage1_prob"], p)
+    assert np.allclose(ctx["f_ctx_sibling_prob"], [0.45, 0.95, 0.95])
+    assert ctx.loc[0, "f_ctx_confident_name_support"] == 0
+    assert ctx.loc[1, "f_ctx_confident_name_support"] == 100
+    assert ctx.loc[2, "f_ctx_confident_name_support"] < 100
+
+
 def test_calibration_bins():
     """Twenty bins retain the observed and predicted rates for nonempty bins."""
     bins = calibration_bins(np.array([0.01, 0.02, 0.99], np.float32),

@@ -192,6 +192,9 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
         scores = (candidates.pop("prune_score").to_numpy() if inline and "prune_score" in candidates
                   else score_pruner(booster, cheap_features(candidates, norm)))
         before = len(candidates)
+        pre = os.environ.get("BER_PRESELECT_OUT", "")
+        if pre:   # pairs before the top-k / top-m cut, so the cut can be re-chosen without re-blocking
+            candidates.assign(prune_score=np.asarray(scores, np.float32)).to_parquet(pre, index=False)
         candidates = select_candidates(candidates, scores, int(os.environ.get("BER_PRUNER_K", "10")),
                                        int(os.environ.get("BER_PRUNER_M", "3")))
         seconds = time.perf_counter() - started
@@ -302,8 +305,15 @@ def _score_and_cap(passes: dict, look: pd.DataFrame, top_k: int, step: int) -> p
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", required=True)
+    ap.add_argument("--reselect", nargs=3, metavar=("PRESELECT", "K", "M"),
+                    help="re-cut saved BER_PRESELECT_OUT pairs to top-K per S1 / top-M per record, no re-blocking")
     a = ap.parse_args()
-    c = generate_candidates(load(a.split, "norm"))
+    if a.reselect:
+        from .pruner import select_candidates
+        pre = pd.read_parquet(a.reselect[0])
+        c = select_candidates(pre, pre.pop("prune_score").to_numpy(), int(a.reselect[1]), int(a.reselect[2]))
+    else:
+        c = generate_candidates(load(a.split, "norm"))
     c.to_parquet(config.interim(a.split, "candidates"), index=False)
     print(f"{a.split}_candidates: {len(c):,} pairs")
     if config.interim(a.split, "gt").exists():          # any labelled split: dev, mid, train

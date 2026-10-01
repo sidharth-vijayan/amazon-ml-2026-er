@@ -11,11 +11,11 @@
 We resolve each S2/S3 record to at most one S1 business with a four-stage pipeline: text normalisation that
 includes our own transliteration of the nine Indian scripts into a script-independent phonetic key;
 recall-first multi-pass blocking; a small learned pruner that cuts the candidate set to at most 10 pairs per S1
-entity, after which the first matching model removes the hopeless pairs (about {{TEST_CANDS_PER_S1}} candidates
+entity, after which the first matching model removes the hopeless pairs (about 4.2 candidates
 per S1 remain); and a two-stage LightGBM matcher whose calibrated probabilities feed a per-entity
 expected-F0.5 decision. The biggest single gain came from treating blocking as the main problem. Measured on
-the full training density, blocking recall went from 0.62 (our first design) to {{BLOCK_RECALL}}, and
-validation macro F0.5 reached {{VAL_F05}}.
+the full training density, blocking recall went from 0.62 (our first design) to 0.960, and
+validation macro F0.5 reached 0.97706 (public leaderboard 0.966753).
 
 ---
 
@@ -133,9 +133,11 @@ missed by the passes. Letting the pruner rank long lists was the single largest 
 | v5 (+ cap 100 ranked by the in-loop pruner) | mid pack (1/3) | 0.968 | 7.4 |
 | v5 | full train | 0.954 | 7.9 |
 | v6 (cap 250, pruner keeps 25 per S1) | full train | 0.959 | 7.5 |
-| v6 + stage-1 filter (p ≥ 0.01) | full train | {{BLOCK_RECALL}} | {{CANDS_PER_S1}} |
+| v6 + two-hop name twins (final) | full train | 0.960 | 7.6 |
+| v5 + stage-1 filter (p ≥ 0.01), measured on full_v5 | full train | 0.954 | 3.8 |
 
-- **Candidate pairs generated (test):** {{TEST_PAIRS}}, i.e. {{TEST_CANDS_PER_S1}} per S1 entity, against
+- **Candidate pairs generated (test):** 7,291,499, i.e. 4.21 per S1 entity (14.19M before the stage-1
+  filter), against
   the 1.73M × 9.97M = 1.7 × 10¹³ possible pairs.
 - **How we ensured true matches were not lost:**
   - Several independent passes each target a different noise type.
@@ -166,8 +168,9 @@ missed by the passes. Letting the pruner rank long lists was the single largest 
 - **Stage 1:** four LightGBM models (127 leaves, learning rate 0.08, early stopping), each trained with one
   of folds 1–4 held out, giving out-of-fold probabilities. They were trained on the v5 candidate set; the
   final v6 candidates have the same shape (at most 10 per S1 and 3 per record), so no refit was needed.
-- **Stage 2:** a LightGBM on the pair features, the stage-1 probabilities and the context features, refit on
-  the v6 candidate pairs.
+- **Stage 2:** a LightGBM on the pair features, the stage-1 probabilities and the context features, including
+  sibling evidence, refit on the v6 candidate pairs. On the same validation pairs the refit scored 0.97706
+  against 0.97584 for the earlier stage 2; averaging the two models was worse at every weight we tried.
 - **Calibration:** isotonic, fitted on the validation fold with cross-fitting.
 - **Folds:** assigned by a hash of the S1 id, so all candidates of an entity share a fold. Fold 0 is never
   used for training.
@@ -185,15 +188,18 @@ missed by the passes. Letting the pruner rank long lists was the single largest 
   appendix B.1).
   Adding a one-to-one step first (each S2/S3 record keeps only its most probable S1) scored the same, because
   the context features already carry that competition.
+- The final submission uses one-to-one followed by exact expected F0.5 (`o2o+efx`), which tied with
+  `efx` alone on validation (0.97706) and guarantees that no S2/S3 record is given to two S1 entities.
 
 ---
 
 ## 5. Results & Error Analysis
 
-- **F0.5 score (macro, validation fold 0 of full train):** {{VAL_F05}} (India {{VAL_IN}}, US {{VAL_US}});
-  micro precision {{VAL_P}}, micro recall {{VAL_R}}.
+- **F0.5 score (macro, validation fold 0 of full train):** 0.97706 (India 0.9695, US 0.9821);
+  micro precision 0.9965, micro recall 0.9438.
 - **Public leaderboard history:** 0.759 (v0) → 0.771 (v1) → 0.941 (v3 blocking + two-stage model) →
-  {{LB_FINAL}} (final).
+  0.9611 (v5) → 0.9636 (v6 blocking, exact decision) → **0.966753** (final: two-hop twins and the stage-2
+  refit with sibling evidence).
 
 Where the remaining loss comes from, before v4 (counterfactuals on a 25% sample of the validation fold):
 recovering all blocking misses would add +0.029, removing all false positives +0.009, and recovering the

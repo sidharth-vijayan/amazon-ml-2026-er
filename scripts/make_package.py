@@ -68,5 +68,5 @@ if __name__ == "__main__":
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
         for p in sorted(build.rglob("*")):
             if p.is_file():
-                z.write(p, p.relative_to(build.parent))
+                z.write(p, p.relative_to(build))   # contents at the zip root, as in the required layout
     print(f"wrote {zpath} ({zpath.stat().st_size / 1e6:.0f} MB)")

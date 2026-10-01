@@ -192,6 +192,9 @@ def generate_candidates(norm: pd.DataFrame, **kw) -> pd.DataFrame:
         scores = (candidates.pop("prune_score").to_numpy() if inline and "prune_score" in candidates
                   else score_pruner(booster, cheap_features(candidates, norm)))
         before = len(candidates)
+        pre = os.environ.get("BER_PRESELECT_OUT", "")
+        if pre:   # pairs before the top-k / top-m cut, so the cut can be re-chosen without re-blocking
+            candidates.assign(prune_score=np.asarray(scores, np.float32)).to_parquet(pre, index=False)
         candidates = select_candidates(candidates, scores, int(os.environ.get("BER_PRUNER_K", "10")),
                                        int(os.environ.get("BER_PRUNER_M", "3")))
         seconds = time.perf_counter() - started
@@ -299,12 +302,77 @@ def _score_and_cap(passes: dict, look: pd.DataFrame, top_k: int, step: int) -> p
     return allp.groupby("s1_rid").head(top_k).reset_index(drop=True)
 
 
+def two_hop_names(cands: pd.DataFrame, norm: pd.DataFrame, n_anchor: int = 5, max_group: int = 20) -> pd.DataFrame:
+    """Add empty-address records whose exact normalised name equals that of a same-source record already
+    among the S1's top n_anchor candidates (by block_score); new pairs are flagged p_two_hop_name.
+
+    Inside one source the records of a business are near-copies of one corrupted name ("Eidson Insight
+    L.L.C." twice in S2 while S1 says "LLC"), and the address is dropped per record. The cheap score counts a
+    missing address as 0, so such records lose their S1 slot to records that share the S1's address; the
+    exact name twin of a record that did get a slot brings them back. Names shared by more than max_group
+    records of one source and country are skipped as too generic.
+    """
+    out = cands if "p_two_hop_name" in cands else cands.assign(p_two_hop_name=np.int8(0))
+    oth = norm[(norm["src"].to_numpy() > 1) & (norm["name_norm"].astype(str).to_numpy() != "")]
+    key = (oth["country"].astype(str).to_numpy() + "|" + oth["src"].astype(str).to_numpy() + "|"
+           + oth["name_norm"].astype(str).to_numpy())
+    g = pd.DataFrame({"rid": oth["rid"].to_numpy(np.int64), "key": key,
+                      "empty": oth["addr_norm"].astype(str).to_numpy() == ""})
+    size = g.groupby("key")["rid"].transform("size").to_numpy()
+    g = g[(size > 1) & (size <= max_group)]
+    top = cands.sort_values(["s1_rid", "block_score"], ascending=[True, False]).groupby("s1_rid").head(n_anchor)
+    anchors = (top[["s1_rid", "cand_rid"]].merge(g[["rid", "key"]], left_on="cand_rid", right_on="rid")
+               [["s1_rid", "key"]].drop_duplicates())
+    new = (anchors.merge(g.loc[g["empty"].to_numpy(), ["rid", "key"]], on="key")[["s1_rid", "rid"]]
+           .rename(columns={"rid": "cand_rid"}).drop_duplicates())
+    new = new.merge(cands[["s1_rid", "cand_rid"]].assign(have=True), on=["s1_rid", "cand_rid"], how="left")
+    new = new[new["have"].isna()].drop(columns="have").reset_index(drop=True)
+    print(f"two-hop names: {len(anchors):,} anchor keys -> {len(new):,} new pairs")
+    if new.empty:
+        return out
+    rids = np.union1d(new["s1_rid"].to_numpy(), new["cand_rid"].to_numpy())
+    look = norm[norm["rid"].isin(rids)].set_index("rid")
+    a, b = look.loc[new["s1_rid"]], look.loc[new["cand_rid"]]
+    name = process.cpdist(a["name_norm"].astype(str).tolist(), b["name_norm"].astype(str).tolist(),
+                          scorer=fuzz.token_set_ratio, workers=-1)
+    pa = a["name_phon"].astype(str).str.replace(" ", "", regex=False).tolist()
+    pb = b["name_phon"].astype(str).str.replace(" ", "", regex=False).tolist()
+    phon = process.cpdist(pa, pb, scorer=fuzz.ratio, workers=-1)
+    phon[(np.array(pa) == "") | (np.array(pb) == "")] = 0
+    cross = a["script"].astype(str).to_numpy() != b["script"].astype(str).to_numpy()
+    new["block_score"] = np.where(cross, 0.6 * phon, 0.6 * np.maximum(name, phon)).astype(out["block_score"].dtype)
+    for col in out.columns:
+        if col not in new:
+            new[col] = np.int8(1) if col == "p_two_hop_name" else np.int8(0)
+    new = new[out.columns].astype(out.dtypes.to_dict())
+    return pd.concat([out, new], ignore_index=True)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", required=True)
+    ap.add_argument("--reselect", nargs=3, metavar=("PRESELECT", "K", "M"),
+                    help="re-cut saved BER_PRESELECT_OUT pairs (comma-separated files, e.g. one per country) "
+                         "to top-K per S1 / top-M per record, without re-blocking")
+    ap.add_argument("--country", help="block one country label only; records never match across countries, so "
+                                      "per-country runs on different machines give the same pairs as one run. "
+                                      "Writes {split}_candidates_<country> and {split}_candidates_pre_<country>")
+    ap.add_argument("--two-hop-names", action="store_true",
+                    help="add empty-address exact-name twins of same-source candidates to the cached candidates")
     a = ap.parse_args()
-    c = generate_candidates(load(a.split, "norm"))
-    c.to_parquet(config.interim(a.split, "candidates"), index=False)
+    if a.two_hop_names:
+        c = two_hop_names(load(a.split, "candidates"), load(a.split, "norm"))
+    elif a.reselect:
+        from .pruner import select_candidates
+        pre = pd.concat([pd.read_parquet(f) for f in a.reselect[0].split(",")], ignore_index=True)
+        c = select_candidates(pre, pre.pop("prune_score").to_numpy(), int(a.reselect[1]), int(a.reselect[2]))
+    else:
+        norm = load(a.split, "norm")
+        if a.country:
+            norm = norm[norm["country"].astype(str) == a.country]
+            os.environ.setdefault("BER_PRESELECT_OUT", str(config.interim(a.split, f"candidates_pre_{a.country}")))
+        c = generate_candidates(norm)
+    c.to_parquet(config.interim(a.split, "candidates" + (f"_{a.country}" if a.country else "")), index=False)
     print(f"{a.split}_candidates: {len(c):,} pairs")
     if config.interim(a.split, "gt").exists():          # any labelled split: dev, mid, train
         from .evaluate import blocking_report

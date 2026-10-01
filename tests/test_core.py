@@ -117,3 +117,18 @@ def test_end_to_end_synthetic(tmp_path):
     for mm, cc in zip(m["matched_entity_ids"], c["candidate_entity_ids"]):
         ms = [x for x in mm.split(",") if x]
         assert len(ms) == len(set(ms)) and set(ms) <= set(cc.split(","))
+
+
+def test_exact_expected_f05_matches_brute_force():
+    """exact_ef_table equals the enumeration over all 2^m label outcomes."""
+    import itertools
+    p = np.array([[0.9, 0.6, 0.3, 0.05], [0.5, 0.5, 0.0, 0.0]])
+    ef = decide.exact_ef_table(p)
+    for row in range(len(p)):
+        for k in range(p.shape[1] + 1):
+            want = 0.0
+            for lab in itertools.product([0, 1], repeat=p.shape[1]):
+                w = np.prod([q if l else 1 - q for q, l in zip(p[row], lab)])
+                g, tp = sum(lab), sum(lab[:k])
+                want += w * ((1.0 if g == 0 else 0.0) if k == 0 else 1.25 * tp / (k + 0.25 * g))
+            assert abs(ef[row, k] - want) < 1e-12

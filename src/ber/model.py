@@ -15,7 +15,7 @@ from rapidfuzz import fuzz, process
 from sklearn.isotonic import IsotonicRegression
 
 from . import config
-from .split import fold_of
+from .split import fold_of, sample_mask
 
 PARAMS = dict(objective="binary", learning_rate=0.05, num_leaves=127,
               min_data_in_leaf=100, feature_fraction=0.8, bagging_fraction=0.8,
@@ -91,6 +91,56 @@ def _sibling_scores(cids: np.ndarray, sibling_ids: np.ndarray,
     return result
 
 
+SIBLING_COLS = ["f_ctx2_addr_any", "f_ctx2_addr_same", "f_ctx2_name_any", "f_ctx2_name_same",
+                "f_ctx2_nums_any", "f_ctx2_nums_same", "f_ctx2_n_any", "f_ctx2_n_same"]
+
+
+def sibling_evidence(feats: pd.DataFrame, probabilities: np.ndarray, norm: pd.DataFrame | None,
+                     conf: float = 0.5, chunk: int = 4_000_000) -> pd.DataFrame:
+    """Compare each candidate with ALL other confident candidates of its S1 (stage-1 prob >= conf).
+
+    The records of one business inside one source are near-copies of the same corrupted text: the same
+    inserted house number ("HN 786"), the same typo'd street number ("252" for "2520"), the same name
+    variant. So agreeing with a confident sibling from the same source is strong evidence for a pair (and a
+    different inserted number is evidence against). For each pair: best address / name token-set score and
+    exact house-number agreement against any confident sibling and against same-source ones, plus counts.
+    """
+    n = len(feats)
+    out = {c: np.zeros(n, np.float32) for c in SIBLING_COLS}
+    if norm is None or not n or not {"addr_norm", "name_norm", "addr_numbers"} <= set(norm.columns):
+        return pd.DataFrame(out, index=feats.index)
+    sids = feats["s1_rid"].to_numpy(np.int64)
+    cids = feats["cand_rid"].to_numpy(np.int64)
+    sure = np.flatnonzero(np.asarray(probabilities) >= conf)
+    pairs = pd.DataFrame({"s1": sids, "i": np.arange(n)}).merge(pd.DataFrame({"s1": sids[sure], "j": sure}), on="s1")
+    pairs = pairs[pairs["i"].to_numpy() != pairs["j"].to_numpy()]
+    i, j = pairs["i"].to_numpy(), pairs["j"].to_numpy()
+    del pairs
+    frame = pd.DataFrame({"i": i, "same": (cids[i] // 10**10) == (cids[j] // 10**10)})
+    rids = norm["rid"].to_numpy()
+    for col, key in (("addr_norm", "addr"), ("name_norm", "name"), ("addr_numbers", "nums")):
+        look = pd.Series(norm[col].to_numpy(), index=rids)
+        vals = np.zeros(len(i), np.float32)
+        for start in range(0, len(i), chunk):
+            a = look.reindex(cids[i[start:start + chunk]]).fillna("").astype(str).to_numpy()
+            b = look.reindex(cids[j[start:start + chunk]]).fillna("").astype(str).to_numpy()
+            if key == "nums":
+                v = ((a == b) & (a != "")).astype(np.float32) * 100
+            else:
+                v = process.cpdist(a.tolist(), b.tolist(), scorer=fuzz.token_set_ratio, workers=-1, dtype=np.float32)
+                v[(a == "") | (b == "")] = 0
+            vals[start:start + chunk] = v
+        frame[key] = vals
+    for scope, part in (("any", frame), ("same", frame[frame["same"].to_numpy()])):
+        g = part.groupby("i")
+        best = g[["addr", "name", "nums"]].max()
+        at = best.index.to_numpy()
+        for key in ("addr", "name", "nums"):
+            out[f"f_ctx2_{key}_{scope}"][at] = best[key].to_numpy(np.float32)
+        out[f"f_ctx2_n_{scope}"][at] = g.size().to_numpy(np.float32)
+    return pd.DataFrame(out, index=feats.index)
+
+
 def context_features(feats: pd.DataFrame, probabilities: np.ndarray,
                      norm: pd.DataFrame | None = None) -> pd.DataFrame:
     """Compare each pair with competitors of its S1 and candidate record."""
@@ -124,6 +174,8 @@ def context_features(feats: pd.DataFrame, probabilities: np.ndarray,
         "f_ctx_sibling_addr": _sibling_scores(cids, sibling_ids, norm, "addr_norm"),
     })
     context.index = feats.index
+    if os.environ.get("BER_CTX_V2", "") == "1":   # sibling evidence (v6s2 models were trained with it)
+        context = pd.concat([context, sibling_evidence(feats, probabilities, norm)], axis=1)
     return context
 
 
@@ -146,6 +198,7 @@ class TwoStageModel:
     iso_x: np.ndarray | None = None
     iso_y: np.ndarray | None = None
     validation_scores: pd.DataFrame | None = None
+    reused_validation_scores: pd.DataFrame | None = None   # set by BER_STAGE1_FROM training (not saved)
 
     def save_model(self, path: str) -> None:
         """Save every model and calibration curve under the requested model directory."""
@@ -175,6 +228,11 @@ def load_model(path: str) -> TwoStageModel | lgb.Booster:
     )
 
 
+def orphan_keep(s1_rid: np.ndarray, drop: float) -> np.ndarray:
+    """False for pairs of the stable `drop` share of S1 entities removed by BER_ORPHAN_DROP."""
+    return sample_mask(s1_rid, 1 - drop)
+
+
 def _calibrate(p: np.ndarray, x: np.ndarray | None,
                y: np.ndarray | None) -> np.ndarray:
     """Interpolate a fitted isotonic curve, or leave predictions unchanged."""
@@ -187,9 +245,18 @@ def train(df: pd.DataFrame, rounds: int = 3000,
 
     BER_STAGE1_LR overrides the stage-1 learning rate (default 0.05): on full train every stage-1
     model was still improving at 3000 rounds, while stage 2 had flattened.
+    BER_STAGE1_FROM=<tag> reuses that model's stage-1 fold models instead of fitting them (same
+    features and folds), so only stage 2 and the calibration are refit.
+    BER_ORPHAN_DROP=<share> removes the pairs of a stable share of S1 entities (all folds) before the
+    stage-2 context is built. Test has about twice as many unmatched S2/S3 records per S1 as train;
+    removing S1s turns their true records into such orphans, which then only compete for other S1s.
+    Validation and calibration use the reduced fold 0 as well, so they see test-like competition.
     """
     cols = feature_cols(df)
     params1 = {**PARAMS, "learning_rate": float(os.environ.get("BER_STAGE1_LR", PARAMS["learning_rate"]))}
+    reuse = os.environ.get("BER_STAGE1_FROM", "")
+    old_model = load_model(str(config.MODELS / reuse / "model.json")) if reuse else None
+    reused = old_model.stage1 if reuse else None
     folds = fold_of(df["s1_rid"].to_numpy())
     labels = df["label"].to_numpy(np.int8)
     oof = np.empty(len(df), np.float32)
@@ -198,13 +265,18 @@ def train(df: pd.DataFrame, rounds: int = 3000,
     for held in range(1, config.N_FOLDS):
         mask = folds == held
         fit = (~val) & (~mask)
-        print(f"stage 1: leave out fold {held} ({mask.sum():,} pairs)")
-        booster = _fit(df, cols, fit, mask, rounds, params1)
+        print(f"stage 1: leave out fold {held} ({mask.sum():,} pairs)" + (f", reused from {reuse}" if reuse else ""))
+        booster = reused[held - 1] if reused else _fit(df, cols, fit, mask, rounds, params1)
         oof[mask] = _predict_booster(booster, df.loc[mask, cols])
         stage1.append(booster)
     oof[val] = 0
     for booster in stage1:
         oof[val] += _predict_booster(booster, df.loc[val, cols]) / len(stage1)
+    drop = float(os.environ.get("BER_ORPHAN_DROP", "0"))
+    if drop:
+        keep = orphan_keep(df["s1_rid"].to_numpy(), drop)
+        print(f"orphan simulation: removing the pairs of {drop:.0%} of S1 entities ({(~keep).sum():,} pairs)")
+        df, oof, labels, val = df.loc[keep], oof[keep], labels[keep], val[keep]
     print("building stage-2 context")
     context = context_features(df, oof, norm)
     all_cols = cols + list(context.columns)
@@ -238,19 +310,32 @@ def train(df: pd.DataFrame, rounds: int = 3000,
         print("isotonic calibration skipped: busy-bin error <= 0.02")
     ids = df.loc[val, ["s1_rid", "cand_rid"]].reset_index(drop=True)
     ids["prob"] = calibrated
-    return TwoStageModel(stage1, stage2, iso_x, iso_y, ids)
+    model = TwoStageModel(stage1, stage2, iso_x, iso_y, ids)
+    if old_model is not None:   # A/B on the same pairs and context: the reused model's own stage 2 + calibration
+        old_raw = _predict_booster(old_model.stage2, stage2_frame.loc[val])
+        model.reused_validation_scores = ids.assign(prob=_calibrate(old_raw, old_model.iso_x, old_model.iso_y))
+    return model
 
 
 def predict(booster: TwoStageModel | lgb.Booster, feats: pd.DataFrame,
             norm: pd.DataFrame | None = None,
             stage1_models: int | None = None,
-            stage1_iterations: int | None = None) -> pd.DataFrame:
+            stage1_iterations: int | None = None,
+            cand_trim: float | None = None) -> pd.DataFrame:
     """Predict calibrated pair probabilities with every stage-one tree (as in training).
 
     Stage 2 was trained on context built from all stage-one trees, so capping them at test time
     shifts its inputs: on full_v3 validation a 500-tree cap scored 0.9513 vs 0.9540 with all trees.
     BER_STAGE1_ITERATIONS=N caps the trees only when speed matters more (0 = all).
+
+    cand_trim (BER_CAND_TRIM, default 0 = off) makes stage 1 the last candidate filter: pairs whose
+    stage-1 probability is below it are dropped before the stage-2 context is built, and only the
+    remaining pairs are returned (they are the candidate set). On full_v5 validation a trim of 0.01
+    cut 7.9 -> 3.8 candidates per S1 with no F0.5 change (0.97424 both; 0.001 gave 4.5 per S1) and
+    pair recall 0.9542 -> 0.9538: the removed pairs are never selected by the decision step.
     """
+    trim = cand_trim if cand_trim is not None else float(os.environ.get("BER_CAND_TRIM", "0"))
+    p_also = None
     if isinstance(booster, lgb.Booster):
         p = _predict_booster(booster, feats)
     else:
@@ -264,15 +349,32 @@ def predict(booster: TwoStageModel | lgb.Booster, feats: pd.DataFrame,
         for first in booster.stage1[:n_first]:
             p += _predict_booster(first, feats,
                                   num_iteration=n_rounds or None) / n_first
+        if trim > 0:
+            keep = p >= trim
+            print(f"candidate trim at stage-1 p >= {trim:g}: {len(p):,} -> {keep.sum():,} pairs")
+            feats, p = feats[keep].reset_index(drop=True), p[keep]
         context = context_features(feats, p, norm)
+        # BER_ALSO_STAGE2=<tag>: that model's stage 2 + calibration also scores these pairs and context
+        # (same stage-1 models required), saved as prob_also for blending without a second full predict
+        also_tag = os.environ.get("BER_ALSO_STAGE2", "")
+        also = load_model(str(config.MODELS / also_tag / "model.json")) if also_tag else None
         cols = booster.stage2.feature_name()
         p2 = np.empty(len(feats), np.float32)
+        p_also = np.empty(len(feats), np.float32) if also is not None else None
         for start in range(0, len(feats), PREDICT_CHUNK):
             end = min(start + PREDICT_CHUNK, len(feats))
             chunk = pd.concat([feats.iloc[start:end].reset_index(drop=True),
                                context.iloc[start:end].reset_index(drop=True)], axis=1)
             p2[start:end] = booster.stage2.predict(chunk[cols], num_threads=0).astype(np.float32)
+            if also is not None:
+                p_also[start:end] = also.stage2.predict(chunk[also.stage2.feature_name()],
+                                                        num_threads=0).astype(np.float32)
         p = _calibrate(p2, booster.iso_x, booster.iso_y)
-    return pd.DataFrame({"s1_rid": feats["s1_rid"].to_numpy(np.int64),
-                         "cand_rid": feats["cand_rid"].to_numpy(np.int64),
-                         "prob": p.astype(np.float32)})
+        if also is not None:
+            p_also = _calibrate(p_also, also.iso_x, also.iso_y)
+    out = pd.DataFrame({"s1_rid": feats["s1_rid"].to_numpy(np.int64),
+                        "cand_rid": feats["cand_rid"].to_numpy(np.int64),
+                        "prob": p.astype(np.float32)})
+    if not isinstance(booster, lgb.Booster) and p_also is not None:
+        out["prob_also"] = p_also.astype(np.float32)
+    return out

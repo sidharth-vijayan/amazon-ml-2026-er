@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>git happens: Business Entity Resolution approach</title>
+<style>
+  @page { size: A4; margin: 14mm 15mm 13mm 15mm; }
+  :root { --ink: #1b1f24; --muted: #555d66; --rule: #c9ced4; --head: #f1f3f5; }
+  body { background: #fff; color: var(--ink); font-family: Calibri, "Segoe UI", Arial, sans-serif;
+         font-size: 9.6pt; line-height: 1.32; margin: 0; }
+  h1 { font-size: 14pt; margin: 0 0 1mm 0; }
+  .sub { color: var(--muted); font-size: 9pt; margin-bottom: 2.5mm; }
+  h2 { font-size: 10.8pt; margin: 3mm 0 1mm 0; border-bottom: 0.6pt solid var(--rule); padding-bottom: 0.6mm; }
+  p { margin: 0 0 1.6mm 0; }
+  ul { margin: 0 0 1.6mm 0; padding-left: 4.5mm; }
+  li { margin: 0 0 0.7mm 0; }
+  table { border-collapse: collapse; width: 100%; margin: 1mm 0 2mm 0; font-size: 8.9pt; }
+  th, td { border: 0.5pt solid var(--rule); padding: 0.7mm 1.6mm; text-align: left; vertical-align: top; }
+  th { background: var(--head); }
+  td.n, th.n { text-align: right; white-space: nowrap; }
+  code { font-family: Consolas, monospace; font-size: 8.6pt; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 4mm; }
+</style>
+</head>
+<body>
+
+<h1>Business Entity Resolution: our approach</h1>
+<div class="sub">Team <b>git happens</b>: Sidharth Vijayan, Shankhadeep Mandal, Harshvardhan Salunke, Shubham Singh.
+Amazon ML Challenge 2026. Code and the full write-up are in the submitted zip.</div>
+
+<h2>1. What the data told us</h2>
+<ul>
+  <li>Every S2/S3 record belongs to at most one S1 business (0 exceptions in 7.64M true pairs), and matched
+    records always share the country label. So the real question per record is "which S1 is this, or none?",
+    and all candidate search can run inside one country.</li>
+  <li>The hard negatives are generated near-copies: the same street with the house number shifted, one name word
+    changed, or another business at the same address. English names also appear in nine Indian scripts
+    ("बेस्ट इंफोटेक लिमिटेड" = "Best Infotech Limited"), and France appears only in test.</li>
+  <li>Records of one business inside one source are copies of the same corrupted text: the same inserted house
+    number, the same typo, the same name variant. Look-alike false matches carry different inserted numbers.</li>
+  <li>Density matters. Our first blocker kept 77% of true pairs on a 10% development sample but only 62% on full
+    train, because each S1 faces ten times more look-alikes at real density. After that, every blocking change
+    was accepted only on full-density data.</li>
+</ul>
+
+<h2>2. Normalisation</h2>
+<p>Lower-casing, accent stripping, canonical legal forms (pvt/private, ltd/limited, llc, sarl, sas, ...),
+English and French street abbreviations, "null"/"&lt;NULL&gt;" removal and address numbers without leading zeros.
+Our own <b>phonetic key</b> transliterates the Indic scripts by the character's offset inside its Unicode block
+(one table for all nine ISCII-derived scripts, with virama, nukta, anusvara and final-schwa rules), then applies
+the same spelling simplifications to Latin text, so "Best Infotech Limited" and its Devanagari spelling both
+become <code>bst anftk</code>. Country is an open label: French knowledge lives only in small dictionaries.</p>
+
+<h2>3. Candidate generation (blocking)</h2>
+<ul>
+  <li><b>Nine passes</b>, per country, combined by union: sorted name core, the S1 name's two rarest words,
+    address-number sets, compact name (website forms), phonetic key, address number + rarest address word,
+    pairs of rarest address words, and character 3-gram TF-IDF on addresses and on phonetic names (top 5 S1 per
+    S2/S3 record). Keys shared by more than 200 records are skipped.</li>
+  <li><b>Learned pruning.</b> A cheap score ranks each S1's union and keeps the best 250. Inside the blocking
+    loop, a 15-leaf LightGBM (the stage-0 pruner: pass flags, name ratios, phonetic ratio, address-number
+    overlap) keeps 25 per S1. A pair survives if it is in its S1's top 10 <b>and</b> its S2/S3 record's top 3.</li>
+  <li><b>Two-hop name twins.</b> An empty-address record whose normalised name exactly equals a same-source
+    record among the S1's five best candidates is added (name groups of 2–20 only).</li>
+  <li><b>Final filter.</b> The stage-1 matcher scores these pairs, and pairs below probability 0.01 are dropped
+    before stage 2. On validation this halved the candidates with the same F0.5. <code>candidate_pairs.tsv</code>
+    lists exactly the pairs stage 2 scored.</li>
+</ul>
+<table>
+  <tr><th>Blocking version (validation fold, full train density)</th><th class="n">Pair recall</th><th class="n">Candidates / S1</th><th class="n">F0.5 ceiling</th></tr>
+  <tr><td>v0: exact keys, top 50 per S1</td><td class="n">0.618</td><td class="n">20.9</td><td class="n">0.790</td></tr>
+  <tr><td>v3: address anchors, pruned TF-IDF, stage-0 pruner</td><td class="n">0.918</td><td class="n">7.2</td><td class="n">0.971</td></tr>
+  <tr><td>v5: phonetic passes, rarest-word anchors, cap 100</td><td class="n">0.954</td><td class="n">7.9</td><td class="n">0.9845</td></tr>
+  <tr><td>v6: cap 250, pruner keeps 25, two-hop twins</td><td class="n">0.960</td><td class="n">7.6</td><td class="n">0.9866</td></tr>
+  <tr><td>v6 after the stage-1 filter (final <code>candidate_pairs.tsv</code>)</td><td class="n">[[TRIM_RECALL]]</td><td class="n">[[TRIM_CANDS]]</td><td class="n">–</td></tr>
+</table>
+<p>On test the final candidate file holds [[TEST_PAIRS]] pairs, [[TEST_CANDS]] per S1, out of 1.73M × 9.97M possible pairs.</p>
+
+<h2>4. Matching model</h2>
+<ul>
+  <li><b>Pair features</b> (rapidfuzz <code>cpdist</code>, chunked): ratio, token-set/sort, partial, Jaro-Winkler
+    and Levenshtein on the normalised, core, compact and phonetic names; IDF-weighted word overlap; legal-form,
+    script and website-form flags; address token similarities, postcode and state agreement, address-number
+    equality/nesting/Jaccard and the gap between differing numbers; empty-field flags; pass flags, rank and
+    gap within the S1's candidates, and name/address popularity.</li>
+  <li><b>Stage 1:</b> four 127-leaf LightGBM models (learning rate 0.08), each trained with one of folds 1–4
+    held out, giving out-of-fold probabilities for stage 2.</li>
+  <li><b>Stage 2:</b> LightGBM on the pair features, the stage-1 probability and <b>context</b>: rank and gap
+    against the best other candidate of the same S1 and of the same S2/S3 record, how many strong candidates
+    compete, and <b>sibling evidence</b>, meaning the pair's best name/address similarity and exact
+    address-number agreement with the S1's confident candidates, same-source and any-source.</li>
+  <li><b>Calibration and decision:</b> isotonic calibration, then for each S1 we keep the top k candidates
+    (k = 0 to 16) that maximise <b>expected F0.5</b>, computed exactly from Poisson-binomial distributions. k = 0
+    handles the S1s with no match. This beat every fixed threshold (0.97440 vs 0.97389 at the best threshold).</li>
+  <li>[[FINAL_MODEL_LINE]]</li>
+  <li>Folds come from a hash of the S1 id, so all candidates of an entity share a fold; fold 0 (442k S1s) is
+    never used for fitting.</li>
+</ul>
+
+<h2>5. Results</h2>
+<table>
+  <tr><th>Model (validation fold 0 of full train)</th><th class="n">F0.5</th><th class="n">India</th><th class="n">US</th><th class="n">Precision</th><th class="n">Recall</th></tr>
+  <tr><td>full_v5: v5 blocking, two-stage LightGBM</td><td class="n">0.97424</td><td class="n">0.9650</td><td class="n">0.9804</td><td class="n">0.9954</td><td class="n">0.9368</td></tr>
+  <tr><td>runA: stage-1 learning rate 0.08, exact expected F0.5</td><td class="n">0.97440</td><td class="n">0.9652</td><td class="n">0.9805</td><td class="n">0.9955</td><td class="n">0.9367</td></tr>
+  <tr><td>[[FINAL_ROW]]</td></tr>
+</table>
+<p>Public leaderboard: 0.759 (baseline) → 0.771 → 0.941 (v3 blocking + two-stage model) → 0.961 (v5)
+→ [[LB_FINAL]] (final). A probe with every French S1 left empty scored 0.830, which puts France at about 0.93
+and India + US at about 0.966.</p>
+
+<h2>6. Experiments</h2>
+<table>
+  <tr><th>Change (validation fold 0 unless noted)</th><th>Effect</th><th>Kept?</th></tr>
+  <tr><td>Blocking tuned on the 10% dev sample, then measured on full train</td><td>recall 0.77 → 0.62</td><td>lesson: full density only</td></tr>
+  <tr><td>Indic transliteration + phonetic key, rarest-word address anchors</td><td>mid-pack recall 0.936 → 0.951</td><td>yes</td></tr>
+  <tr><td>Per-S1 cap raised 25 → 100 → 250, ranked by the in-loop pruner</td><td>recall 0.951 → 0.968 (mid pack); 0.954 → 0.959 (full)</td><td>yes</td></tr>
+  <tr><td>Stage-1 learning rate 0.05 → 0.08 (loss still falling at 3,000 rounds)</td><td>F0.5 0.97424 → 0.97437</td><td>yes</td></tr>
+  <tr><td>Expected-F0.5 decision instead of a fixed threshold; one-to-one step first</td><td>0.97389 → 0.97437; one-to-one ±0.00001</td><td>EF yes, 1-to-1 no</td></tr>
+  <tr><td>Exact expected F0.5 instead of 256 samples</td><td>0.97437 → 0.97440, 6× faster</td><td>yes</td></tr>
+  <tr><td>Stage-1 probability ≥ 0.01 as the last candidate filter</td><td>7.9 → 3.8 candidates / S1, same F0.5</td><td>yes</td></tr>
+  <tr><td>Averaging the logits of two two-stage models</td><td>0.97440 → 0.97447</td><td>yes</td></tr>
+  <tr><td>French legal words and "bis/ter" numbers in normalisation (leaderboard)</td><td>0.9611 → 0.960</td><td>no</td></tr>
+  [[EXTRA_EXPERIMENT_ROWS]]
+</table>
+<p>Where the error is (full_v5): blocking cost 0.0155 of F0.5 and matching 0.0103. Of the true pairs the model
+rejected, 37% had an empty address on one side (2% among accepted ones). False matches were mostly confident
+(median probability 0.90): generated near-copies that differ only in the house number.</p>
+
+<h2>7. Conclusion</h2>
+<p>At this scale, entity resolution is decided in candidate generation. The matcher kept about 98% of the
+true pairs it was shown at 99.5% precision from early on; nearly every later gain came from putting more true
+pairs in front of it without growing the candidate set, and from measuring at real data density. The largest
+remaining loss is empty-address records whose name is shared by 15–27 S1 entities. The two-hop twins recover
+those with a same-source copy; the next step is a blocking score that does not reward an empty address.</p>
+<p style="color:#555d66">Engineering: Python, pandas/pyarrow, rapidfuzz, scikit-learn, sparse_dot_topn and LightGBM (all
+MIT/BSD/Apache); no external data and no pretrained models. One 20-core, 24 GB laptop: test blocking 95 min
+(peak 13 GB). Every function is documented, each stage runs from the command line and logs time and memory,
+and <code>scripts/run_final.sh</code> reproduces the submission from raw data.</p>
+
+</body>
+</html>

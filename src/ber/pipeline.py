@@ -9,9 +9,11 @@ Every train run appends a line to experiments/results.jsonl.
 """
 import argparse
 import json
+import os
 import subprocess
 import time
 
+import numpy as np
 import pandas as pd
 import psutil
 
@@ -20,7 +22,7 @@ from .blocking import generate_candidates
 from .evaluate import blocking_report, report
 from .features import compute_features
 from .io_utils import load, run_validator, write_submission
-from .model import add_labels, load_model, predict, train
+from .model import add_labels, load_model, orphan_keep, predict, train
 from .normalize import normalize_records
 from .split import is_val, sample_mask
 
@@ -40,7 +42,7 @@ def _peak_gb() -> float:
     return round(getattr(mi, "peak_wset", mi.rss) / 1e9, 2)
 
 
-RECIPES = ["t:0.3", "t:0.4", "t:0.5", "t:0.6", "o2o+t:0.3", "o2o+t:0.4", "o2o+t:0.5", "o2o+t:0.6", "ef", "o2o+ef"]
+RECIPES = ["t:0.3", "t:0.4", "t:0.5", "t:0.6", "o2o+t:0.3", "o2o+t:0.4", "o2o+t:0.5", "o2o+t:0.6", "ef", "o2o+ef", "efx", "o2o+efx"]
 
 
 def _stage(split: str, name: str, fn, redo: set) -> pd.DataFrame:
@@ -87,6 +89,9 @@ def run_train(split: str, tag: str, redo: set, sample: float = 1.0) -> None:
     if sample < 1:
         s1 = s1[sample_mask(s1["rid"].to_numpy(), sample)]
     val_s1 = s1[is_val(s1["rid"].to_numpy())]
+    drop = float(os.environ.get("BER_ORPHAN_DROP", "0"))
+    if drop:   # S1 entities removed by the orphan simulation are not scored (see model.train)
+        val_s1 = val_s1[orphan_keep(val_s1["rid"].to_numpy(), drop)]
     blk = blocking_report(cands, gt, val_s1["rid"].to_numpy())
     print("blocking (val):", json.dumps(blk))
 
@@ -100,6 +105,11 @@ def run_train(split: str, tag: str, redo: set, sample: float = 1.0) -> None:
     scores = booster.validation_scores
     scores.to_parquet(config.MODELS / tag / "val_scores.parquet", index=False)   # fold-0 probs for error analysis
     results = {r: report(decide.apply(scores, r), gt, val_s1, TEST_MIX) for r in RECIPES}
+    if booster.reused_validation_scores is not None:   # BER_STAGE1_FROM: the reused model on the same pairs
+        booster.reused_validation_scores.to_parquet(config.MODELS / tag / "val_scores_reused.parquet", index=False)
+        for r in ["ef", "o2o+ef"]:
+            m = report(decide.apply(booster.reused_validation_scores, r), gt, val_s1, TEST_MIX)
+            print(f"reused model  {r:7s} f05={m['f05']:.5f} P={m['precision_micro']:.4f} R={m['recall_micro']:.4f}")
     for r, m in sorted(results.items(), key=lambda x: -x[1]["f05"]):
         print(f"{r:12s} f05={m['f05']:.5f} P={m['precision_micro']:.4f} R={m['recall_micro']:.4f} "
               f"singletons={m['f05_singletons']:.4f}")
@@ -130,10 +140,20 @@ def run_predict(split: str, tag: str, recipe: str, redo: set) -> None:
     matches = decide.apply(scores, recipe)
     STAGE_LOG["predict+decide"] = {"sec": round(time.time() - t), "rss_gb": _rss_gb(), "peak_gb": _peak_gb(), "rows": len(scores)}
     out = config.OUTPUT / f"{split}_{tag}"
-    write_submission(norm[["rid", "entity_id", "src"]], matches, cands, out)
+    # the scored pairs are the candidate set (fewer than `cands` when BER_CAND_TRIM filters at stage 1)
+    write_submission(norm[["rid", "entity_id", "src"]], matches, scores[["s1_rid", "cand_rid"]], out)
     print(f"recipe {recipe}: {len(matches):,} matched pairs")
     if split == "test":
         print("validator:", "PASS" if run_validator(out) else "FAILED or not run")
+    if "prob_also" in scores:   # BER_ALSO_STAGE2: also write the logit blend of both stage-2 models
+        key = ["s1_rid", "cand_rid"]
+        w = float(os.environ.get("BER_BLEND_W", "0.5"))   # weight of this model's stage 2
+        blend = blend_scores([scores[key + ["prob"]], scores[key + ["prob_also"]].rename(columns={"prob_also": "prob"})],
+                             [w, 1 - w])
+        blend_out = config.OUTPUT / f"{split}_{tag}_blend"
+        write_submission(norm[["rid", "entity_id", "src"]], decide.apply(blend, recipe), blend[key], blend_out)
+        if split == "test":
+            print("blend validator:", "PASS" if run_validator(blend_out) else "FAILED or not run")
     line = {"time": time.strftime("%Y-%m-%d %H:%M"), "cmd": "predict", "tag": tag, "split": split,
             "commit": _commit(), "recipe": recipe, "stages": STAGE_LOG, "n_matches": len(matches)}
     with open(config.RESULTS, "a") as f:
@@ -141,9 +161,55 @@ def run_predict(split: str, tag: str, recipe: str, redo: set) -> None:
     print("stage times:", json.dumps(STAGE_LOG))
 
 
+def blend_scores(parts: list[pd.DataFrame], weights: list[float] | None = None) -> pd.DataFrame:
+    """Weighted mean (default: plain mean) of the models' logits over the same scored pairs.
+
+    Each part has s1_rid, cand_rid, prob; the pairs come from the first part and must all be in the others.
+    """
+    key = ["s1_rid", "cand_rid"]
+    base = parts[0][key]
+    logits = []
+    for part in parts:
+        p = base.merge(part, on=key, how="left", validate="one_to_one")["prob"]
+        if p.isna().any():
+            raise ValueError("models to blend must have scored exactly the same pairs")
+        p = np.clip(p.to_numpy(np.float64), 1e-6, 1 - 1e-6)
+        logits.append(np.log(p / (1 - p)))
+    w = np.full(len(parts), 1 / len(parts)) if weights is None else np.asarray(weights, np.float64) / np.sum(weights)
+    return base.assign(prob=(1 / (1 + np.exp(-np.tensordot(w, logits, axes=1)))).astype(np.float32))
+
+
+def run_blend(split: str, tags: list[str], tag: str, recipe: str | None, weights: list[float] | None = None) -> None:
+    """Blend saved {split}_scores of several models (same candidate pairs), decide and write the submission.
+
+    A score file with a prob_also column (BER_ALSO_STAGE2) counts as two models, so a blend written by predict
+    can be re-decided with other weights without re-scoring.
+
+    On fold 0, averaging two two-stage models' logits scored above either model (full_v5 0.97424, runA
+    0.97437, blend 0.97446).
+    """
+    key = ["s1_rid", "cand_rid"]
+    parts = []
+    for t in tags:
+        sc = pd.read_parquet(config.MODELS / t / f"{split}_scores.parquet")
+        parts.append(sc[key + ["prob"]])
+        if "prob_also" in sc:
+            parts.append(sc[key + ["prob_also"]].rename(columns={"prob_also": "prob"}))
+    scores = blend_scores(parts, weights)
+    recipe = recipe or json.loads((config.MODELS / tags[0] / "recipe.json").read_text())["recipe"]
+    matches = decide.apply(scores, recipe)
+    out = config.OUTPUT / f"{split}_{tag}"
+    write_submission(load(split, "records", ["rid", "entity_id", "src"]), matches, scores[["s1_rid", "cand_rid"]], out)
+    print(f"blend of {tags} ({len(parts)} models, weights {weights or 'equal'}), recipe {recipe}: {len(matches):,} matched pairs over {len(scores):,} candidates")
+    if split == "test":
+        print("validator:", "PASS" if run_validator(out) else "FAILED or not run")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["train", "predict"])
+    ap.add_argument("cmd", choices=["train", "predict", "blend"])
+    ap.add_argument("--tags", default="", help="blend only: comma list of model tags whose saved scores to average")
+    ap.add_argument("--weights", default="", help="blend only: comma list of logit weights (default: equal)")
     ap.add_argument("--split", required=True)
     ap.add_argument("--tag", required=True)
     ap.add_argument("--decide", default=None, help="decision recipe for predict, e.g. 'o2o+ef'")
@@ -153,5 +219,8 @@ if __name__ == "__main__":
     redo = {s for s in a.redo.split(",") if s}
     if a.cmd == "train":
         run_train(a.split, a.tag, redo, a.sample)
+    elif a.cmd == "blend":
+        run_blend(a.split, [t for t in a.tags.split(",") if t], a.tag, a.decide,
+                  [float(w) for w in a.weights.split(",") if w] or None)
     else:
         run_predict(a.split, a.tag, a.decide, redo)
